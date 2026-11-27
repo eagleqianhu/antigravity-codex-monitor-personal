@@ -1266,7 +1266,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
             turns.append(turn)
             turns.sort(key=lambda t: t.get("started_ms") or 0)
             attach(session, turn, d, status)
-            if turns[-1] is turn and not (session["status"] == "aborted" and status == "running"):
+            if turns[-1] is turn:
                 session.update(status=status, updated_fmt=turn["started_fmt"], updated_ms=d_ms)
             continue
         pmeta = _resolve_project_meta(sid, cwd, desktop_meta)

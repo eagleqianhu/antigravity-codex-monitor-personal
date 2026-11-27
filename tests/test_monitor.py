@@ -201,7 +201,8 @@ class MonitorTests(unittest.TestCase):
         self.assertIn('已收到停止指令', sess['turns'][-1]['final_message'])
 
         # Resuming after an older stop command must stay 'running' while PID is alive
-        later = '2026-11-27T08:05:00Z'
+        from datetime import timedelta, timezone
+        later = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat().replace('+00:00', 'Z')
         self.write_rollout('s-stop',
                            (start, 'turn_context', {'turn_id': 't1'}),
                            (start, 'event_msg', {'type': 'item_completed', 'turn_id': 't1', 'item': {'type': 'UserMessage', 'content': [{'text': 'Run job'}]}}),
