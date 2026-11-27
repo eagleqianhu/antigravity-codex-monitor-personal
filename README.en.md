@@ -1,6 +1,12 @@
-# Antigravity Codex Monitor
+# antigravity-codex-monitor自用修改版 (Personal Fork)
 
 [简体中文](./README.md) · **English**
+
+> [!IMPORTANT]
+> **Original Project Attribution & Disclaimer**  
+> - **Original Project**: `Lyl101010/antigravity-codex-monitor`  
+> - **Original URL**: https://github.com/Lyl101010/antigravity-codex-monitor  
+> - **Notice**: This repository is a **personal modified version** built on top of the original project above. It is shared as-is for personal use only—**no warranty and no responsibility for any bugs or issues**. For the upstream release, please visit [Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor).
 
 [![Version](https://img.shields.io/badge/version-1.1.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)

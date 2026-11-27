@@ -1,6 +1,13 @@
-# Antigravity Codex Monitor
+# antigravity-codex-monitor自用修改版
 
 **简体中文** · [English](./README.en.md)
+
+> [!IMPORTANT]
+> **声明与原项目致谢**  
+> - **原项目名称**：`Lyl101010/antigravity-codex-monitor`  
+> - **原项目地址**：https://github.com/Lyl101010/antigravity-codex-monitor  
+> - **本仓库性质**：基于上述原项目进行的**个人自用二次修改版**（新增了 Codex 额度显示、Codex Desktop 原有项目/对话同步与增删改管理、选中对话绑定任务与默认模型联动等功能）。  
+> - **免责说明**：本版本仅用于个人日常使用与朋友间交流，**不对任何 Bug、数据变动或兼容性问题负责**；如需稳定原版，请优先前往原项目 [Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor)。
 
 [![Version](https://img.shields.io/badge/version-1.1.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](https://github.com/Lyl101010/antigravity-codex-monitor)
@@ -55,7 +62,7 @@
 ### 方式一：复制引导词发给你的 AI Agent 一键安装（推荐）
 
 > **复制发给 Antigravity**：  
-> 请帮我克隆 `https://github.com/eagleqianhu/antigravity-codex-monitor.git`（若无 git 可直接下载该仓库 main 分支 zip 解压），阅读仓库内的 `INSTALL_SKILL.md`，按其中步骤完成前置检查（注意安装 `mcp<2`）、插件安装与 `verify` 验收，并将 `examples/codex-delegation-rule.md` 复制到 `~/.gemini/config/rules/codex-delegation.md` 后提示我刷新插件。
+> 请帮我克隆 `https://github.com/eagleqianhu/antigravity-codex-monitor-personal.git`（若无 git 可直接下载该仓库 main 分支 zip 解压），阅读仓库内的 `INSTALL_SKILL.md`，按其中步骤完成前置检查（注意安装 `mcp<2`）、插件安装与 `verify` 验收，并将 `examples/codex-delegation-rule.md` 复制到 `~/.gemini/config/rules/codex-delegation.md` 后提示我刷新插件。
 
 ### 方式二：手动命令行安装
 
