@@ -1,0 +1,1276 @@
+import argparse
+import json
+import os
+import pathlib
+import re
+import sqlite3
+import subprocess
+import threading
+import time
+import uuid
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+CODEX_HOME = pathlib.Path(os.path.abspath(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")))
+STATE_DB = max(CODEX_HOME.glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, default=CODEX_HOME / "state_missing.sqlite")
+SESSIONS_DIR = CODEX_HOME / "sessions"
+DISPATCH_LOG = CODEX_HOME / "codex-worker-dispatches.json"
+ACTIVE_THREAD_FILE = CODEX_HOME / "antigravity-active-thread.json"
+CODEX_CONFIG_FILE = CODEX_HOME / "antigravity-codex-config.json"
+HIDDEN_THREADS_FILE = CODEX_HOME / "antigravity-hidden-threads.json"
+RATE_LIMITS_CACHE_FILE = CODEX_HOME / "antigravity-rate-limits-cache.json"
+MODELS_CACHE_FILE = CODEX_HOME / "models_cache.json"
+GLOBAL_STATE_FILE = CODEX_HOME / ".codex-global-state.json"
+SESSION_INDEX_FILE = CODEX_HOME / "session_index.jsonl"
+DEFAULT_PORT = 18423
+
+_CLIENTS_LOCK = threading.Lock()
+_ACTIVE_CLIENTS = 0
+_SERVER_REF = None
+
+
+def clean_path(p):
+    if not p:
+        return ""
+    s = str(p)
+    if s.startswith("\\\\?\\"):
+        s = s[4:]
+    return s
+
+
+def path_key(p):
+    value = os.path.normpath(clean_path(p)) if p else ""
+    return value.lower() if os.name == "nt" else value
+
+
+def parse_dt(value):
+    if not value:
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            if value > 1e12:
+                value /= 1000.0
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def fmt_ts(value):
+    dt = parse_dt(value)
+    if not dt:
+        return "-"
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def to_epoch_ms(value):
+    dt = parse_dt(value)
+    return int(dt.timestamp() * 1000) if dt else None
+
+
+def strip_discipline_footer(text):
+    marker = "[EXECUTION DISCIPLINE]"
+    idx = text.find(marker)
+    return text[:idx].strip() if idx != -1 else text.strip()
+
+
+def read_session_header(path):
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            line = f.readline()
+        if not line:
+            return None
+        obj = json.loads(line)
+        if obj.get("type") != "session_meta":
+            return None
+        pl = obj.get("payload") or {}
+        return {
+            "session_id": pl.get("id") or pl.get("session_id") or "",
+            "source": pl.get("source") or "",
+            "cwd": clean_path(pl.get("cwd") or ""),
+            "created_at": obj.get("timestamp"),
+        }
+    except Exception:
+        return None
+
+
+def collect_exec_threads(limit=30, include_session_ids=(), scan_sessions=True):
+    include_session_ids = set(include_session_ids)
+    by_sid = {}
+
+    if STATE_DB.is_file():
+        try:
+            uri = STATE_DB.as_uri()
+            if uri.startswith("file://") and not uri.startswith("file:///"):
+                uri = "file:////" + uri.removeprefix("file://")
+            with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True)) as con:
+                query = """
+                    SELECT id, rollout_path, cwd, created_at, updated_at, model, reasoning_effort, tokens_used
+                    FROM threads
+                    WHERE source = 'exec'
+                """
+                rows = con.execute(query + " ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+                if include_session_ids:
+                    placeholders = ",".join("?" for _ in include_session_ids)
+                    rows += con.execute(query + f" AND id IN ({placeholders})", tuple(include_session_ids)).fetchall()
+            for r in rows:
+                rp = clean_path(r[1])
+                mtime = pathlib.Path(rp).stat().st_mtime if rp and pathlib.Path(rp).is_file() else (r[4] or 0)
+                by_sid[r[0]] = {
+                    "session_id": r[0],
+                    "rollout_path": rp,
+                    "cwd": clean_path(r[2]),
+                    "created_at": r[3],
+                    "updated_at": mtime,
+                    "model": r[5] or "",
+                    "effort": r[6] or "",
+                    "tokens_used": r[7] or 0,
+                }
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc) and "no such column" not in str(exc):
+                raise
+
+    # Scan recent sessions alongside the database; scan all dates when it is absent.
+    now = datetime.now()
+    if not scan_sessions:
+        day_dirs = []
+    elif STATE_DB.is_file():
+        day_dirs = [SESSIONS_DIR / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" for day in (now - timedelta(days=delta) for delta in range(3))]
+    else:
+        day_dirs = [p for p in SESSIONS_DIR.glob("*/*/*") if p.is_dir()]
+    for day_dir in day_dirs:
+        if not day_dir.is_dir():
+            continue
+        for fp in day_dir.glob("rollout-*.jsonl"):
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            hdr = read_session_header(fp)
+            if not hdr or hdr.get("source") != "exec":
+                continue
+            sid = hdr["session_id"]
+            if not sid:
+                continue
+            if sid in by_sid:
+                by_sid[sid]["updated_at"] = max(by_sid[sid]["updated_at"], st.st_mtime)
+                if not by_sid[sid]["rollout_path"]:
+                    by_sid[sid]["rollout_path"] = str(fp)
+            else:
+                by_sid[sid] = {
+                    "session_id": sid,
+                    "rollout_path": str(fp),
+                    "cwd": hdr["cwd"],
+                    "created_at": hdr["created_at"],
+                    "updated_at": st.st_mtime,
+                    "model": "",
+                    "effort": "",
+                    "tokens_used": 0,
+                }
+
+    ordered = sorted(by_sid.values(), key=lambda x: float(x.get("updated_at") or 0), reverse=True)
+    return ordered[:limit] + [th for th in ordered[limit:] if th["session_id"] in include_session_ids]
+
+
+def load_hidden_threads():
+    if not HIDDEN_THREADS_FILE.is_file():
+        return set()
+    try:
+        data = json.loads(HIDDEN_THREADS_FILE.read_text(encoding="utf-8-sig"))
+        return {str(x) for x in data if x} if isinstance(data, list) else set()
+    except Exception:
+        return set()
+
+
+def _add_hidden_thread(sid):
+    hidden = load_hidden_threads()
+    hidden.add(sid)
+    CODEX_HOME.mkdir(parents=True, exist_ok=True)
+    tmp = HIDDEN_THREADS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted(hidden), ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, HIDDEN_THREADS_FILE)
+
+
+def load_active_thread():
+    if not ACTIVE_THREAD_FILE.is_file():
+        return None
+    try:
+        data = json.loads(ACTIVE_THREAD_FILE.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict) and data.get("session_id"):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def save_active_thread(session_id="", cwd="", title="", project=""):
+    sid = (session_id or "").strip()
+    if not sid:
+        try:
+            ACTIVE_THREAD_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        return None
+    payload = {
+        "session_id": sid,
+        "cwd": clean_path(cwd),
+        "title": (title or "").strip(),
+        "project": (project or "").strip(),
+        "selected_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+    CODEX_HOME.mkdir(parents=True, exist_ok=True)
+    tmp = ACTIVE_THREAD_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, ACTIVE_THREAD_FILE)
+    return payload
+
+
+def _fmt_window_info(win):
+    if not isinstance(win, dict):
+        return None
+    used = float(win.get("used_percent") or 0.0)
+    resets_at = win.get("resets_at")
+    return {
+        "used_percent": round(used, 1),
+        "remaining_percent": round(max(0.0, 100.0 - used), 1),
+        "window_minutes": int(win.get("window_minutes") or 0),
+        "resets_at": resets_at,
+        "resets_fmt": fmt_ts(resets_at) if resets_at else "-",
+    }
+
+
+def read_latest_rate_limits():
+    best = None
+    best_ts = 0.0
+    if SESSIONS_DIR.is_dir():
+        rollouts = []
+        for fp in SESSIONS_DIR.glob("*/*/*/rollout-*.jsonl"):
+            try:
+                rollouts.append((fp.stat().st_mtime, fp))
+            except OSError:
+                continue
+        rollouts.sort(key=lambda x: x[0], reverse=True)
+        for _, fp in rollouts[:100]:
+            try:
+                lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for raw in reversed(lines):
+                if "rate_limits" not in raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                if obj.get("type") != "event_msg":
+                    continue
+                pl = obj.get("payload") or {}
+                if pl.get("type") != "token_count":
+                    continue
+                rl = pl.get("rate_limits")
+                if not isinstance(rl, dict):
+                    continue
+                dt = parse_dt(obj.get("timestamp"))
+                ts_val = dt.timestamp() if dt else fp.stat().st_mtime
+                if ts_val >= best_ts:
+                    best_ts = ts_val
+                    best = {
+                        "plan_type": rl.get("plan_type") or "",
+                        "limit_id": rl.get("limit_id") or "codex",
+                        "primary": _fmt_window_info(rl.get("primary")),
+                        "secondary": _fmt_window_info(rl.get("secondary")),
+                        "credits": rl.get("credits") if isinstance(rl.get("credits"), dict) else None,
+                        "updated_fmt": fmt_ts(obj.get("timestamp")),
+                    }
+                break
+    if best:
+        try:
+            CODEX_HOME.mkdir(parents=True, exist_ok=True)
+            tmp = RATE_LIMITS_CACHE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(best, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, RATE_LIMITS_CACHE_FILE)
+        except OSError:
+            pass
+        return best
+    if RATE_LIMITS_CACHE_FILE.is_file():
+        try:
+            cached = json.loads(RATE_LIMITS_CACHE_FILE.read_text(encoding="utf-8-sig"))
+            if isinstance(cached, dict) and (cached.get("primary") or cached.get("secondary")):
+                return cached
+        except Exception:
+            pass
+    return None
+
+
+def load_codex_model_config():
+    if CODEX_CONFIG_FILE.is_file():
+        try:
+            data = json.loads(CODEX_CONFIG_FILE.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                return {"model": str(data.get("model") or ""), "effort": str(data.get("effort") or "")}
+        except Exception:
+            pass
+    return {"model": "", "effort": ""}
+
+
+def save_codex_model_config(model="", effort=""):
+    payload = {"model": (model or "").strip(), "effort": (effort or "").strip()}
+    CODEX_HOME.mkdir(parents=True, exist_ok=True)
+    tmp = CODEX_CONFIG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, CODEX_CONFIG_FILE)
+    return payload
+
+
+def load_available_models():
+    if MODELS_CACHE_FILE.is_file():
+        try:
+            data = json.loads(MODELS_CACHE_FILE.read_text(encoding="utf-8", errors="replace"))
+            models = []
+            for m in (data.get("models") or []):
+                slug = m.get("slug")
+                if not slug or m.get("visibility") == "hide":
+                    continue
+                efforts = [r.get("effort") for r in (m.get("supported_reasoning_levels") or []) if r.get("effort")]
+                models.append({"slug": slug, "name": m.get("display_name") or slug, "efforts": efforts or ["low", "medium", "high", "xhigh"]})
+            if models:
+                return models
+        except Exception:
+            pass
+    return [
+        {"slug": "gpt-6.2-astra", "name": "GPT-6.2-Astra", "efforts": ["low", "medium", "high", "xhigh"]},
+        {"slug": "gpt-6.2-sol", "name": "GPT-6.2-Sol", "efforts": ["low", "medium", "high", "xhigh"]},
+        {"slug": "gpt-6.1-sol", "name": "GPT-6.1-Sol", "efforts": ["low", "medium", "high", "xhigh"]},
+    ]
+
+
+def _load_global_state_raw():
+    if GLOBAL_STATE_FILE.is_file():
+        try:
+            data = json.loads(GLOBAL_STATE_FILE.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _save_global_state_raw(gs):
+    CODEX_HOME.mkdir(parents=True, exist_ok=True)
+    tmp = GLOBAL_STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(gs, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, GLOBAL_STATE_FILE)
+
+
+def create_codex_project(name, root_path):
+    pname = (name or "").strip()
+    rpath = clean_path(root_path).strip().strip('"').strip("'")
+    if not rpath:
+        if not pname:
+            raise ValueError("Project name or path is required")
+        rpath = str((pathlib.Path.home() / "Desktop" / pname))
+    p = pathlib.Path(rpath).expanduser()
+    if p.exists() and not p.is_dir():
+        raise ValueError(f"Path exists and is not a directory: {rpath}")
+    if not p.exists():
+        p.mkdir(parents=True, exist_ok=True)
+    resolved = str(p.resolve())
+    if not pname:
+        pname = p.name or resolved
+    gs = _load_global_state_raw()
+    lp = gs.setdefault("local-projects", {})
+    po = gs.setdefault("project-order", [])
+    now_ms = int(time.time() * 1000)
+    for pid, pdata in lp.items():
+        if any(path_key(rp) == path_key(resolved) for rp in (pdata.get("rootPaths") or [])):
+            pdata["name"] = pname
+            pdata["updatedAt"] = now_ms
+            _save_global_state_raw(gs)
+            return pid
+    pid = str(uuid.uuid4())
+    lp[pid] = {"id": pid, "name": pname, "rootPaths": [resolved], "createdAt": now_ms, "updatedAt": now_ms}
+    if pid not in po:
+        po.insert(0, pid)
+    _save_global_state_raw(gs)
+    return pid
+
+
+def rename_codex_project(project_id, new_name):
+    pid = (project_id or "").strip()
+    name = (new_name or "").strip()
+    if not pid or not name:
+        raise ValueError("project_id and new_name are required")
+    gs = _load_global_state_raw()
+    lp = gs.get("local-projects") or {}
+    if pid not in lp:
+        raise ValueError(f"Project not found: {pid}")
+    lp[pid]["name"] = name
+    lp[pid]["updatedAt"] = int(time.time() * 1000)
+    _save_global_state_raw(gs)
+
+
+def delete_codex_project(project_id):
+    pid = (project_id or "").strip()
+    if not pid:
+        raise ValueError("project_id is required")
+    gs = _load_global_state_raw()
+    lp = gs.get("local-projects") or {}
+    lp.pop(pid, None)
+    if isinstance(gs.get("project-order"), list):
+        gs["project-order"] = [x for x in gs["project-order"] if x != pid]
+    assigns = gs.get("thread-project-assignments") or {}
+    pless = gs.setdefault("projectless-thread-ids", [])
+    for sid in [k for k, v in assigns.items() if isinstance(v, dict) and v.get("projectId") == pid]:
+        assigns.pop(sid, None)
+        if sid not in pless:
+            pless.append(sid)
+    _save_global_state_raw(gs)
+
+
+def rename_codex_thread(session_id, new_title):
+    sid = (session_id or "").strip()
+    title = (new_title or "").strip()
+    if not sid or not title:
+        raise ValueError("session_id and new_title are required")
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    CODEX_HOME.mkdir(parents=True, exist_ok=True)
+    with SESSION_INDEX_FILE.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"id": sid, "thread_name": title, "updated_at": now_iso}, ensure_ascii=False) + "\n")
+    if STATE_DB.is_file():
+        try:
+            with closing(sqlite3.connect(str(STATE_DB), timeout=5.0)) as con:
+                con.execute("UPDATE threads SET name = ? WHERE id = ?", (title, sid))
+                con.commit()
+        except sqlite3.OperationalError:
+            pass
+    active = load_active_thread()
+    if active and active.get("session_id") == sid:
+        save_active_thread(sid, active.get("cwd", ""), title, active.get("project", ""))
+
+
+def _find_codex_exe():
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "(Get-AppxPackage OpenAI.Codex | Select-Object -First 1).InstallLocation"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, check=False
+        )
+        loc = r.stdout.strip()
+        if loc and (pathlib.Path(loc) / "app/resources/codex.exe").is_file():
+            return str(pathlib.Path(loc) / "app/resources/codex.exe")
+    except Exception:
+        pass
+    import shutil
+    found = shutil.which("codex")
+    if found:
+        return found
+    sandbox_bin = CODEX_HOME / ".sandbox-bin" / ("codex.exe" if os.name == "nt" else "codex")
+    return str(sandbox_bin) if sandbox_bin.is_file() else None
+
+
+def delete_codex_thread(session_id):
+    sid = (session_id or "").strip()
+    if not sid:
+        raise ValueError("session_id is required")
+    _add_hidden_thread(sid)
+    is_uuid = False
+    try:
+        uuid.UUID(sid)
+        is_uuid = True
+    except ValueError:
+        pass
+    if is_uuid:
+        codex_exe = _find_codex_exe()
+        if codex_exe:
+            try:
+                subprocess.run(
+                    [codex_exe, "delete", "--force", sid],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False
+                )
+            except Exception:
+                pass
+    if STATE_DB.is_file():
+        try:
+            with closing(sqlite3.connect(str(STATE_DB), timeout=5.0)) as con:
+                con.execute("UPDATE threads SET archived = 1 WHERE id = ?", (sid,))
+                con.commit()
+        except sqlite3.OperationalError:
+            pass
+    gs = _load_global_state_raw()
+    if isinstance(gs.get("pinned-thread-ids"), list):
+        gs["pinned-thread-ids"] = [x for x in gs["pinned-thread-ids"] if x != sid]
+    if isinstance(gs.get("projectless-thread-ids"), list):
+        gs["projectless-thread-ids"] = [x for x in gs["projectless-thread-ids"] if x != sid]
+    if isinstance(gs.get("thread-project-assignments"), dict):
+        gs["thread-project-assignments"].pop(sid, None)
+    _save_global_state_raw(gs)
+    active = load_active_thread()
+    if active and active.get("session_id") == sid:
+        save_active_thread("")
+
+
+def create_codex_thread(project_id="", cwd="", title="新对话"):
+    tname = (title or "").strip() or "新对话"
+    gs = _load_global_state_raw()
+    lp = gs.get("local-projects") or {}
+    target_cwd = clean_path(cwd).strip()
+    pname = ""
+    if project_id and project_id in lp:
+        pdata = lp[project_id]
+        pname = pdata.get("name") or ""
+        if not target_cwd and pdata.get("rootPaths"):
+            target_cwd = clean_path(pdata["rootPaths"][0])
+    if not target_cwd:
+        target_cwd = os.getcwd()
+    if not pname:
+        pname = pathlib.Path(target_cwd).name or "Codex"
+
+    codex_exe = _find_codex_exe()
+    if not codex_exe:
+        raise RuntimeError("Codex CLI executable not found")
+
+    env = dict(os.environ, CODEX_INTERNAL_ORIGINATOR_OVERRIDE="Codex Desktop")
+    proc = subprocess.Popen(
+        [codex_exe, "app-server", "--stdio"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", env=env,
+    )
+    sid = ""
+    try:
+        def send(obj):
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "codex_vscode", "title": "Codex Desktop", "version": "0.1.0"}}})
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if msg.get("id") == 1:
+                send({"jsonrpc": "2.0", "method": "initialized"})
+                send({"jsonrpc": "2.0", "id": 2, "method": "thread/start", "params": {"cwd": target_cwd, "approvalPolicy": "never", "sandbox": "workspace-write"}})
+            elif msg.get("id") == 2:
+                sid = (msg.get("result") or {}).get("thread", {}).get("id", "")
+                if sid:
+                    send({"jsonrpc": "2.0", "id": 3, "method": "thread/name/set", "params": {"threadId": sid, "name": tname}})
+                else:
+                    break
+            elif msg.get("id") == 3:
+                break
+    finally:
+        proc.terminate()
+    if not sid:
+        raise RuntimeError("Failed to create Codex thread via app-server")
+
+    if project_id and project_id in lp:
+        assigns = gs.setdefault("thread-project-assignments", {})
+        assigns[sid] = {"projectKind": "local", "projectId": project_id}
+    else:
+        pless = gs.setdefault("projectless-thread-ids", [])
+        if sid not in pless:
+            pless.append(sid)
+    _save_global_state_raw(gs)
+    save_active_thread(sid, target_cwd, tname, pname)
+    return sid
+
+
+def open_in_explorer(target_path):
+    tp = clean_path(target_path).strip()
+    if not tp:
+        raise ValueError("Path is empty")
+    p = pathlib.Path(tp)
+    if not p.exists():
+        raise ValueError(f"Path does not exist: {tp}")
+    if os.name == "nt":
+        subprocess.Popen(["explorer", str(p.resolve())])
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(p.resolve())])
+    else:
+        subprocess.Popen(["xdg-open", str(p.resolve())])
+
+
+def load_codex_desktop_meta():
+    meta = {
+        "local_projects": {},
+        "project_order": [],
+        "thread_assignments": {},
+        "sidebar_thread_orders": {},
+        "pinned_ids": [],
+        "projectless_ids": set(),
+        "thread_names": {},
+    }
+    if GLOBAL_STATE_FILE.is_file():
+        try:
+            gs = json.loads(GLOBAL_STATE_FILE.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(gs, dict):
+                meta["local_projects"] = gs.get("local-projects") or {}
+                meta["project_order"] = gs.get("project-order") or []
+                meta["thread_assignments"] = gs.get("thread-project-assignments") or {}
+                meta["sidebar_thread_orders"] = gs.get("sidebar-project-thread-orders") or {}
+                meta["pinned_ids"] = gs.get("pinned-thread-ids") or []
+                meta["projectless_ids"] = set(gs.get("projectless-thread-ids") or [])
+        except Exception:
+            pass
+    if SESSION_INDEX_FILE.is_file():
+        try:
+            for line in SESSION_INDEX_FILE.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                if isinstance(obj, dict) and obj.get("id") and obj.get("thread_name"):
+                    meta["thread_names"][obj["id"]] = str(obj["thread_name"])
+        except Exception:
+            pass
+    return meta
+
+
+def collect_desktop_threads(limit=120, include_session_ids=()):
+    if not STATE_DB.is_file():
+        return []
+    include_session_ids = set(include_session_ids)
+    by_sid = {}
+    try:
+        uri = STATE_DB.as_uri()
+        if uri.startswith("file://") and not uri.startswith("file:///"):
+            uri = "file:////" + uri.removeprefix("file://")
+        with closing(sqlite3.connect(f"{uri}?mode=ro", uri=True)) as con:
+            query = """
+                SELECT id, rollout_path, cwd, title, created_at, updated_at, model, reasoning_effort, tokens_used, source, name, COALESCE(is_pinned, 0)
+                FROM threads
+                WHERE COALESCE(archived, 0) = 0 AND source IN ('vscode', 'cli', 'appServer') AND attached_thread_parent_id IS NULL
+            """
+            rows = con.execute(query + " ORDER BY updated_at DESC LIMIT ?", (limit,)).fetchall()
+            if include_session_ids:
+                placeholders = ",".join("?" for _ in include_session_ids)
+                rows += con.execute(query + f" AND id IN ({placeholders})", tuple(include_session_ids)).fetchall()
+        for r in rows:
+            rp = clean_path(r[1])
+            mtime = pathlib.Path(rp).stat().st_mtime if rp and pathlib.Path(rp).is_file() else (r[5] or 0)
+            by_sid[r[0]] = {
+                "session_id": r[0],
+                "rollout_path": rp,
+                "cwd": clean_path(r[2]),
+                "db_title": (r[10] or r[3] or "").strip(),
+                "created_at": r[4],
+                "updated_at": mtime,
+                "model": r[6] or "",
+                "effort": r[7] or "",
+                "tokens_used": r[8] or 0,
+                "source": r[9] or "vscode",
+                "is_pinned": bool(r[11]),
+            }
+    except sqlite3.OperationalError:
+        return []
+    return list(by_sid.values())
+
+
+def load_dispatches():
+    if not DISPATCH_LOG.is_file():
+        return []
+    try:
+        data = json.loads(DISPATCH_LOG.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def format_cmd(item):
+    parsed = item.get("parsed_cmd")
+    if isinstance(parsed, list) and parsed:
+        parts = [p.get("cmd", "") for p in parsed if isinstance(p, dict) and p.get("cmd")]
+        if parts:
+            return " && ".join(parts)
+    cmd = item.get("command")
+    if isinstance(cmd, list):
+        if len(cmd) >= 3 and cmd[1] in ("-Command", "-c"):
+            return str(cmd[2])
+        return " ".join(str(x) for x in cmd)
+    return str(cmd or "")
+
+
+def parse_rollout(path_str):
+    p = pathlib.Path(path_str)
+    if not p.is_file():
+        return []
+
+    turns = []
+    current = None
+    last_model = ""
+    last_effort = ""
+    last_cwd = ""
+
+    def ensure_turn(turn_id, ts):
+        nonlocal current
+        if current is None or (turn_id and current.get("turn_id") != turn_id):
+            current = {
+                "turn_id": turn_id or f"turn-{len(turns) + 1}",
+                "started_at": ts,
+                "ended_at": None,
+                "status": "running",
+                "model": last_model,
+                "effort": last_effort,
+                "cwd": last_cwd,
+                "prompt": "",
+                "final_message": "",
+                "events": [],
+                "files": [],
+                "cmd_count": 0,
+                "tokens": None,
+            }
+            turns.append(current)
+        return current
+
+    try:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        t = obj.get("type")
+        ts = obj.get("timestamp")
+        pl = obj.get("payload") or {}
+
+        if t == "turn_context":
+            last_model = pl.get("model") or last_model
+            last_effort = pl.get("effort") or last_effort
+            last_cwd = clean_path(pl.get("cwd") or last_cwd)
+            tr = ensure_turn(pl.get("turn_id"), ts)
+            tr["model"] = last_model
+            tr["effort"] = last_effort
+            tr["cwd"] = last_cwd
+
+        elif t == "event_msg":
+            sub = pl.get("type")
+            if sub == "task_started":
+                tid = (pl.get("turn_attribution") or {}).get("turn_id") or pl.get("turn_id")
+                tr = ensure_turn(tid, ts)
+                tr["started_at"] = ts
+            elif sub == "thread_settings_applied":
+                ts_obj = pl.get("thread_settings") or {}
+                last_model = ts_obj.get("model") or last_model
+                if current:
+                    current["model"] = last_model
+            elif sub == "item_completed":
+                tr = ensure_turn(pl.get("turn_id"), ts)
+                item = pl.get("item") or {}
+                itype = item.get("type")
+                if itype == "UserMessage":
+                    texts = [c.get("text", "") for c in (item.get("content") or []) if isinstance(c, dict)]
+                    full = "\n".join(x for x in texts if x).strip()
+                    if full and not tr["prompt"]:
+                        tr["prompt"] = strip_discipline_footer(full)
+                elif itype == "AgentMessage":
+                    texts = [c.get("text", "") or c.get("Text", "") for c in (item.get("content") or []) if isinstance(c, dict)]
+                    msg = "\n".join(x for x in texts if x).strip()
+                    if msg:
+                        if item.get("phase") == "commentary":
+                            tr["events"].append({
+                                "kind": "commentary",
+                                "ts": fmt_ts(ts),
+                                "text": msg,
+                            })
+                        else:
+                            tr["final_message"] = msg
+                elif itype == "CommandExecution":
+                    cmd_str = format_cmd(item)
+                    dur_obj = item.get("duration") or {}
+                    dur_s = None
+                    if isinstance(dur_obj, dict) and "secs" in dur_obj:
+                        dur_s = round(dur_obj.get("secs", 0) + dur_obj.get("nanos", 0) / 1e9, 2)
+                    out = str(item.get("aggregated_output") or "")
+                    if len(out) > 4000:
+                        out = out[:4000] + "\n... (truncated)"
+                    tr["cmd_count"] += 1
+                    tr["events"].append({
+                        "kind": "command",
+                        "ts": fmt_ts(ts),
+                        "cmd": cmd_str,
+                        "exit_code": item.get("exit_code"),
+                        "duration_s": dur_s,
+                        "output": out,
+                    })
+                elif itype == "FileChange":
+                    changes = item.get("changes") or {}
+                    file_items = []
+                    for fpath, meta in changes.items():
+                        cpath = clean_path(fpath)
+                        kind = meta.get("type", "edit") if isinstance(meta, dict) else "edit"
+                        diff = ""
+                        if isinstance(meta, dict):
+                            if meta.get("unified_diff"):
+                                diff = str(meta["unified_diff"])
+                            elif meta.get("content"):
+                                raw_lines = str(meta["content"]).splitlines()
+                                diff = "\n".join("+" + ln for ln in raw_lines[:180])
+                                if len(raw_lines) > 180:
+                                    diff += f"\n... (+{len(raw_lines) - 180} more lines)"
+                        if len(diff) > 10000:
+                            diff = diff[:10000] + "\n... (truncated)"
+                        f_entry = {"path": cpath, "kind": kind, "diff": diff}
+                        file_items.append(f_entry)
+                        existing = next((x for x in tr["files"] if path_key(x["path"]) == path_key(cpath)), None)
+                        if existing is None:
+                            tr["files"].append({"path": cpath, "kind": kind})
+                        elif kind == "delete":
+                            existing["kind"] = "delete"
+                        elif existing["kind"] != "add":
+                            existing["kind"] = kind
+                    if file_items:
+                        tr["events"].append({
+                            "kind": "file_change",
+                            "ts": fmt_ts(ts),
+                            "changes": file_items,
+                        })
+            elif sub == "token_count":
+                info = pl.get("info") or {}
+                usage = info.get("last_token_usage") or info.get("total_token_usage") or {}
+                if current and usage:
+                    inp = usage.get("input_tokens", 0) or 0
+                    cached = usage.get("cached_input_tokens", 0) or 0
+                    out = usage.get("output_tokens", 0) or 0
+                    reas = usage.get("reasoning_output_tokens", 0) or 0
+                    tot = usage.get("total_tokens", inp + out) or 0
+                    current["tokens"] = {
+                        "input": inp,
+                        "cached": cached,
+                        "output": out,
+                        "reasoning": reas,
+                        "total": tot,
+                    }
+            elif sub in ("task_complete", "turn_aborted"):
+                tid = (pl.get("turn_attribution") or {}).get("turn_id") or pl.get("turn_id")
+                tr = ensure_turn(tid, ts)
+                tr["ended_at"] = ts
+                if sub == "turn_aborted" or pl.get("status") == "aborted":
+                    tr["status"] = "aborted"
+                elif tr["status"] != "aborted":
+                    if pl.get("error") or pl.get("status") in ("error", "failed"):
+                        tr["status"] = "failed"
+                    elif tr["status"] == "running":
+                        tr["status"] = "completed"
+                if pl.get("last_agent_message"):
+                    tr["final_message"] = pl["last_agent_message"]
+
+    cleaned_turns = []
+    try:
+        file_age_s = max(0.0, time.time() - p.stat().st_mtime)
+    except OSError:
+        file_age_s = 0.0
+    for idx, tr in enumerate(turns):
+        if file_age_s > 600:
+            if not tr["prompt"] and not tr["events"] and not tr["final_message"]:
+                continue
+            if tr["status"] == "running":
+                tr["status"] = "aborted" if not tr["final_message"] and not tr["events"] else "completed"
+        s_dt = parse_dt(tr["started_at"])
+        e_dt = parse_dt(tr["ended_at"])
+        tr["duration_s"] = round((e_dt - s_dt).total_seconds(), 1) if (s_dt and e_dt) else None
+        tr["started_ms"] = to_epoch_ms(tr["started_at"])
+        tr["started_fmt"] = fmt_ts(tr["started_at"])
+        tr["ended_fmt"] = fmt_ts(tr["ended_at"])
+        cleaned_turns.append(tr)
+    return cleaned_turns
+
+
+def dispatch_session_ids(dispatches, session_id, dispatch_id):
+    ids = {session_id} if session_id else set()
+    if dispatch_id:
+        ids.add(dispatch_id)
+        ids.update(d["session_id"] for d in dispatches if d.get("dispatch_id") == dispatch_id and d.get("session_id"))
+    return ids
+
+
+def _resolve_project_meta(sid, cwd, desktop_meta, is_desktop=False):
+    local_projects = desktop_meta["local_projects"]
+    project_order = desktop_meta["project_order"]
+    order_map = {pid: idx for idx, pid in enumerate(project_order)}
+    assign = desktop_meta["thread_assignments"].get(sid)
+    pid = assign.get("projectId") if isinstance(assign, dict) else None
+    is_projectless = sid in desktop_meta.get("projectless_ids", set())
+
+    if not pid and not is_projectless and cwd:
+        ck = path_key(cwd)
+        for cand_pid, pdata in local_projects.items():
+            for rp in (pdata.get("rootPaths") or []):
+                if path_key(rp) == ck:
+                    pid = cand_pid
+                    break
+            if pid:
+                break
+
+    proj_data = local_projects.get(pid) if pid else None
+    if isinstance(proj_data, dict) and proj_data.get("name"):
+        pname = proj_data["name"]
+        porder = order_map.get(pid, 9990)
+    elif is_desktop:
+        pid = "__projectless__"
+        pname = "未归类对话"
+        porder = 9998
+    else:
+        pname = pathlib.Path(cwd).name if cwd else "unknown"
+        porder = 9999
+
+    custom_orders = desktop_meta["sidebar_thread_orders"].get(pid) if pid and pid != "__projectless__" else None
+    torder = custom_orders.index(sid) if isinstance(custom_orders, list) and sid in custom_orders else 9999
+    return {
+        "project_id": pid or "",
+        "project": pname,
+        "project_order": porder,
+        "thread_order": torder,
+        "pinned": sid in desktop_meta["pinned_ids"],
+        "title": desktop_meta["thread_names"].get(sid, ""),
+    }
+
+
+def build_state(limit=25, include_session_id="", include_dispatch_id=""):
+    hidden_ids = load_hidden_threads()
+    dispatches = [
+        d for d in load_dispatches()
+        if isinstance(d, dict) and d.get("direction", "ag_to_codex") == "ag_to_codex"
+        and d.get("session_id") not in hidden_ids
+    ]
+    active_thread = load_active_thread()
+    active_sid = active_thread["session_id"] if active_thread else ""
+    target_sids = dispatch_session_ids(dispatches, include_session_id, include_dispatch_id)
+    if active_sid:
+        target_sids.add(active_sid)
+    desktop_meta = load_codex_desktop_meta()
+    threads = [th for th in collect_exec_threads(limit=limit + 1, include_session_ids=target_sids) if th["session_id"] not in hidden_ids]
+    can_match_pending = len(threads) <= limit
+    threads = threads[:limit] + [th for th in threads[limit:] if th["session_id"] in target_sids]
+
+    sessions = []
+    by_sid = {}
+    for th in threads:
+        turns = parse_rollout(th["rollout_path"])
+        if not turns:
+            continue
+        for tr in turns:
+            tr["dispatcher_model"] = ""
+
+        model = th["model"] or next((t["model"] for t in reversed(turns) if t["model"]), "unknown")
+        effort = th["effort"] or next((t["effort"] for t in reversed(turns) if t["effort"]), "")
+        pmeta = _resolve_project_meta(th["session_id"], th["cwd"], desktop_meta)
+        item = {
+            "session_id": th["session_id"],
+            "dispatch_ids": [],
+            "direction": "ag_to_codex",
+            "cwd": th["cwd"],
+            "project": pmeta["project"],
+            "model": model,
+            "effort": effort,
+            "updated_fmt": fmt_ts(th["updated_at"]),
+            "updated_ms": to_epoch_ms(th["updated_at"]),
+            "tokens_used": th["tokens_used"],
+            "status": turns[-1]["status"],
+            "turns": turns,
+        }
+        if pmeta["title"]:
+            item["title"] = pmeta["title"]
+        if pmeta["project_id"]:
+            item["project_id"] = pmeta["project_id"]
+        if pmeta["project_order"] != 9999:
+            item["project_order"] = pmeta["project_order"]
+        if pmeta["thread_order"] != 9999:
+            item["thread_order"] = pmeta["thread_order"]
+        if pmeta["pinned"]:
+            item["pinned"] = True
+        sessions.append(item)
+        by_sid[th["session_id"]] = item
+
+    matched_turns = set()
+    pending = []
+
+    def attach(session, turn, dispatch, status):
+        dispatch_id = dispatch.get("dispatch_id") or ""
+        turn["dispatch_id"] = dispatch_id
+        turn["dispatcher_model"] = dispatch.get("dispatcher_model") or ""
+        if dispatch_id and dispatch_id not in session["dispatch_ids"]:
+            session["dispatch_ids"].append(dispatch_id)
+        if status == "failed" and turn["status"] != "aborted":
+            turn["status"] = "failed"
+
+    dispatches.sort(key=lambda d: to_epoch_ms(d.get("started_at")) or 0, reverse=True)
+    for d in dispatches:
+        status = d.get("status")
+        try:
+            if int(d.get("exit_code") or 0) != 0:
+                status = "failed"
+        except (TypeError, ValueError):
+            pass
+        sid = d.get("session_id") or ""
+        d_ms = to_epoch_ms(d.get("started_at")) or 0
+        session = by_sid.get(sid)
+        if session:
+            rollout_turns = session["turns"]
+            if d_ms:
+                candidates = [
+                    t for t in rollout_turns
+                    if t["started_ms"] is not None and -5000 <= t["started_ms"] - d_ms < 120_000
+                    and (to_epoch_ms(t["ended_at"]) or d_ms) >= d_ms
+                    and (sid, t["turn_id"]) not in matched_turns
+                ]
+                turn = min(candidates, key=lambda t: (abs(t["started_ms"] - d_ms), t["started_ms"] < d_ms), default=None)
+            else:
+                turn = rollout_turns[-1] if rollout_turns else None
+            if turn is not None and (sid, turn["turn_id"]) not in matched_turns:
+                matched_turns.add((sid, turn["turn_id"]))
+                attach(session, turn, d, status)
+                session["status"] = rollout_turns[-1]["status"]
+                continue
+        if status in ("running", "failed"):
+            pending.append((d, status, sid, d_ms))
+
+    # Before thread.started, require a unique new rollout with the dispatch's prompt and cwd.
+    known_sids = {d.get("session_id") for d in dispatches if d.get("session_id")}
+    pending_matches = {}
+    match_counts = {}
+    for index, (d, status, sid, d_ms) in enumerate(pending):
+        root = path_key(d.get("target_root"))
+        preview = strip_discipline_footer(d.get("prompt_preview") or "")
+        if not can_match_pending or sid or status != "running" or not (d_ms and root and preview):
+            continue
+        candidates = []
+        for session in sessions:
+            turn = session["turns"][0]
+            if (session["session_id"] not in known_sids and path_key(session["cwd"]) == root
+                    and 0 <= (turn["started_ms"] or 0) - d_ms < 120_000
+                    and (turn["prompt"] == preview or (len(preview) == 4000 and turn["prompt"].startswith(preview)))):
+                candidates.append(session)
+                candidate_sid = session["session_id"]
+                match_counts[candidate_sid] = match_counts.get(candidate_sid, 0) + 1
+        if len(candidates) == 1:
+            pending_matches[index] = candidates[0]
+
+    for index, (d, status, sid, d_ms) in enumerate(pending):
+        match = pending_matches.get(index)
+        if match and match_counts[match["session_id"]] == 1:
+            attach(match, match["turns"][0], d, status)
+            continue
+        session = by_sid.get(sid)
+        cwd = clean_path(d.get("target_root", ""))
+        turn = {
+            "turn_id": "pending-" + d["dispatch_id"] if session and d.get("dispatch_id") else "pending",
+            "dispatch_id": d.get("dispatch_id") or "",
+            "started_ms": d_ms,
+            "started_fmt": fmt_ts(d.get("started_at")),
+            "ended_fmt": "-",
+            "duration_s": None,
+            "status": status,
+            "model": d.get("model") or "config default",
+            "dispatcher_model": d.get("dispatcher_model") or "",
+            "effort": d.get("effort") or "medium",
+            "cwd": cwd,
+            "prompt": strip_discipline_footer(d.get("prompt_preview") or ""),
+            "final_message": "",
+            "events": [{"kind": "commentary", "ts": fmt_ts(d.get("started_at")), "text": "任务已派发，等待 Codex 启动并写入事件流..."}] if status == "running" else [],
+            "files": [],
+            "cmd_count": 0,
+            "tokens": None,
+        }
+        if session:
+            turns = session["turns"]
+            turns.append(turn)
+            turns.sort(key=lambda t: t.get("started_ms") or 0)
+            attach(session, turn, d, status)
+            if turns[-1] is turn and not (session["status"] == "aborted" and status == "running"):
+                session.update(status=status, updated_fmt=turn["started_fmt"], updated_ms=d_ms)
+            continue
+        session = {
+            "session_id": sid or d.get("dispatch_id") or "pending",
+            "dispatch_ids": [d["dispatch_id"]] if d.get("dispatch_id") else [],
+            "direction": "ag_to_codex",
+            "cwd": cwd,
+            "project": pathlib.Path(cwd).name if cwd else "unknown",
+            "model": turn["model"],
+            "effort": turn["effort"],
+            "updated_fmt": turn["started_fmt"],
+            "updated_ms": d_ms,
+            "tokens_used": 0,
+            "status": status,
+            "turns": [turn],
+        }
+        sessions.insert(0, session)
+        if sid:
+            by_sid[sid] = session
+
+    sessions.sort(key=lambda s: (s.get("status") == "running", int(s.get("updated_ms") or 0)), reverse=True)
+    visible = sessions[:limit]
+    for session in sessions[limit:]:
+        if ((include_session_id and session["session_id"] == include_session_id) or
+                (include_dispatch_id and (session["session_id"] == include_dispatch_id or
+                                          include_dispatch_id in session["dispatch_ids"]))):
+            visible.append(session)
+
+    # Merge Codex Desktop (non-exec) threads preserving Codex project order and thread titles.
+    desktop_threads = collect_desktop_threads(limit=120, include_session_ids=target_sids)
+    full_parse_sids = set(target_sids)
+    for dt in desktop_threads:
+        sid = dt["session_id"]
+        if sid in by_sid or sid in hidden_ids:
+            continue
+        pmeta = _resolve_project_meta(sid, dt["cwd"], desktop_meta, is_desktop=True)
+        title = pmeta["title"] or (dt["db_title"].splitlines()[0].strip() if dt["db_title"] else "") or "Codex 对话"
+        turns = parse_rollout(dt["rollout_path"]) if (sid in full_parse_sids and dt["rollout_path"]) else []
+        if not turns:
+            turns = [{
+                "turn_id": "summary",
+                "started_ms": to_epoch_ms(dt["created_at"]),
+                "started_fmt": fmt_ts(dt["created_at"]),
+                "ended_fmt": fmt_ts(dt["updated_at"]),
+                "duration_s": None,
+                "status": "completed",
+                "model": dt["model"] or "codex",
+                "dispatcher_model": "",
+                "effort": dt["effort"] or "",
+                "cwd": dt["cwd"],
+                "prompt": title,
+                "final_message": "",
+                "events": [],
+                "files": [],
+                "cmd_count": 0,
+                "tokens": None,
+                "is_summary": True,
+            }]
+        for tr in turns:
+            tr.setdefault("dispatcher_model", "")
+        visible.append({
+            "session_id": sid,
+            "dispatch_ids": [],
+            "direction": "codex_local",
+            "source": dt["source"],
+            "title": title,
+            "cwd": dt["cwd"],
+            "project": pmeta["project"],
+            "project_id": pmeta["project_id"],
+            "project_order": pmeta["project_order"],
+            "thread_order": pmeta["thread_order"],
+            "pinned": pmeta["pinned"] or dt.get("is_pinned", False),
+            "model": dt["model"] or next((t["model"] for t in reversed(turns) if t.get("model")), "unknown"),
+            "effort": dt["effort"] or next((t["effort"] for t in reversed(turns) if t.get("effort")), ""),
+            "updated_fmt": fmt_ts(dt["updated_at"]),
+            "updated_ms": to_epoch_ms(dt["updated_at"]),
+            "tokens_used": dt["tokens_used"],
+            "status": turns[-1]["status"],
+            "turns": turns,
+        })
+
+    order_map = {pid: idx for idx, pid in enumerate(desktop_meta["project_order"])}
+    projects = []
+    for pid, pdata in (desktop_meta["local_projects"] or {}).items():
+        if not isinstance(pdata, dict):
+            continue
+        projects.append({
+            "project_id": pid,
+            "name": pdata.get("name") or pid,
+            "cwd": clean_path((pdata.get("rootPaths") or [""])[0]),
+            "order": order_map.get(pid, 9990),
+        })
+    projects.sort(key=lambda x: x["order"])
+
+    return {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "server_time_ms": int(time.time() * 1000),
+        "rate_limits": read_latest_rate_limits(),
+        "active_thread": active_thread,
+        "model_config": load_codex_model_config(),
+        "available_models": load_available_models(),
+        "projects": projects,
+        "sessions": visible,
+    }
+
+
+def compute_fingerprint(include_session_id="", include_dispatch_id=""):
+    parts = []
+    for label, fpath in (("d", DISPATCH_LOG), ("a", ACTIVE_THREAD_FILE), ("c", CODEX_CONFIG_FILE), ("h", HIDDEN_THREADS_FILE), ("g", GLOBAL_STATE_FILE), ("i", SESSION_INDEX_FILE)):
+        if fpath.is_file():
+            try:
+                st = fpath.stat()
+                parts.append(f"{label}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                pass
+    if STATE_DB.is_file():
+        for path in (STATE_DB, STATE_DB.with_name(STATE_DB.name + "-wal")):
+            try:
+                st = path.stat()
+                parts.append(f"{path.name}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                pass
+        if include_session_id or include_dispatch_id:
+            dispatches = (d for d in load_dispatches() if isinstance(d, dict) and d.get("direction", "ag_to_codex") == "ag_to_codex")
+            target_sids = dispatch_session_ids(dispatches, include_session_id, include_dispatch_id)
+            for thread in collect_exec_threads(limit=0, include_session_ids=target_sids, scan_sessions=False):
+                if not thread["rollout_path"]:
+                    continue
+                path = pathlib.Path(thread["rollout_path"])
+                try:
+                    st = path.stat()
+                    parts.append(f"{path.name}:{st.st_mtime_ns}:{st.st_size}")
+                except OSError:
+                    pass
+    now = datetime.now()
+    if STATE_DB.is_file():
+        day_dirs = [SESSIONS_DIR / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" for day in (now - timedelta(days=delta) for delta in range(2))]
+    else:
+        day_dirs = [p for p in SESSIONS_DIR.glob("*/*/*") if p.is_dir()]
+    for day_dir in day_dirs:
+        if not day_dir.is_dir():
+            continue
+        for fp in sorted(day_dir.glob("rollout-*.jsonl")):
+            try:
+                st = fp.stat()
+                parts.append(f"{fp.name}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                pass
+    return "|".join(parts)
+
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        port = self.server.server_address[1]
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1 or hosts[0].lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            self.send_error(403)
+            return False
+        return True
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def do_GET(self):
+        if self.path.startswith("/api/state"):
+            body = json.dumps(build_state(), ensure_ascii=False).encode("utf-8")
+            content_type = "application/json; charset=utf-8"
+        elif self.path == "/":
+            body = (pathlib.Path(__file__).parent / "ui" / "app.html").read_bytes()
+            content_type = "text/html; charset=utf-8"
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    args = parser.parse_args()
+    ThreadingHTTPServer(("127.0.0.1", args.port), DashboardHandler).serve_forever()
