@@ -184,6 +184,12 @@ html, body {
   font-size: 11px; padding: 0 2px; text-decoration: underline;
   white-space: nowrap; flex-shrink: 0;
 }
+.stop-task-btn {
+  padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  border: 1px solid var(--crimson); background: var(--crimson-soft); color: var(--crimson);
+  cursor: pointer; white-space: nowrap; flex-shrink: 0;
+}
+.stop-task-btn:hover { background: var(--crimson); color: #fff; }
 .model-bar {
   margin: 0 12px 9px; display: flex; align-items: center; gap: 6px;
 }

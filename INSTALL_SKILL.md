@@ -50,7 +50,7 @@ python install.py verify --json
 确认返回：
 - `"verified": true`
 - `"html_bytes"` > 0 且小于 10 MiB
-- `"tools"` 包含 `"open_codex_monitor"`、`"get_codex_state"`、`"select_codex_thread"`、`"set_codex_model"`、`"manage_codex_project"`、`"manage_codex_thread"`
+- `"tools"` 包含 `"open_codex_monitor"`、`"get_codex_state"`、`"select_codex_thread"`、`"set_codex_model"`、`"manage_codex_project"`、`"manage_codex_thread"`、`"stop_codex_task"`
 
 ## Step 4：启用与交付指引
 

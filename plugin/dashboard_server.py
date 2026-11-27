@@ -174,6 +174,119 @@ def collect_exec_threads(limit=30, include_session_ids=(), scan_sessions=True):
     return ordered[:limit] + [th for th in ordered[limit:] if th["session_id"] in include_session_ids]
 
 
+def _is_pid_alive(pid):
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return bool(ok and code.value == STILL_ACTIVE)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _kill_pid_tree(pid):
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return
+    if pid_int <= 0:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid_int)], stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    else:
+        import signal
+        try:
+            os.kill(pid_int, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def stop_codex_dispatches(dispatch_id="", session_id="", reason="停止工作"):
+    reason_text = (reason or "").strip() or "停止工作"
+    entries = load_dispatches()
+    changed = False
+    stopped = []
+    target_sid = (session_id or "").strip()
+    target_cwd = ""
+
+    for d in entries:
+        if not isinstance(d, dict) or d.get("direction", "ag_to_codex") != "ag_to_codex":
+            continue
+        if d.get("status") != "running":
+            continue
+        match = False
+        if dispatch_id and d.get("dispatch_id") == dispatch_id:
+            match = True
+        elif target_sid and d.get("session_id") == target_sid:
+            match = True
+        elif not dispatch_id and not target_sid:
+            match = True
+        if match:
+            if d.get("pid"):
+                _kill_pid_tree(d["pid"])
+            d["status"] = "aborted"
+            d["ended_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            if not target_sid and d.get("session_id"):
+                target_sid = str(d["session_id"])
+            if not target_cwd and d.get("target_root"):
+                target_cwd = str(d["target_root"])
+            stopped.append(d.get("dispatch_id") or "")
+            changed = True
+
+    if not target_sid:
+        active = load_active_thread()
+        if active:
+            target_sid = active.get("session_id") or ""
+            target_cwd = target_cwd or active.get("cwd") or ""
+
+    if target_sid or stopped:
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        entries.append({
+            "dispatch_id": f"stop-{uuid.uuid4().hex[:12]}",
+            "direction": "ag_to_codex",
+            "session_id": target_sid,
+            "target_root": target_cwd,
+            "mode": "control",
+            "sandbox": "",
+            "model": "",
+            "effort": "",
+            "started_at": now_iso,
+            "ended_at": now_iso,
+            "prompt_preview": reason_text,
+            "stop_reply": "已收到停止指令，任务已中止。",
+            "is_stop_command": True,
+            "status": "aborted",
+        })
+        changed = True
+
+    if changed:
+        CODEX_HOME.mkdir(parents=True, exist_ok=True)
+        tmp = DISPATCH_LOG.with_name(f".dispatch-{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(entries[-200:], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, DISPATCH_LOG)
+    return {"stopped_dispatches": stopped, "session_id": target_sid, "reason": reason_text}
+
+
 def load_hidden_threads():
     if not HIDDEN_THREADS_FILE.is_file():
         return set()
@@ -946,6 +1059,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
     target_sids = dispatch_session_ids(dispatches, include_session_id, include_dispatch_id)
     if active_sid:
         target_sids.add(active_sid)
+    dispatched_sids = {d.get("session_id") for d in dispatches if d.get("session_id")}
     desktop_meta = load_codex_desktop_meta()
     threads = [th for th in collect_exec_threads(limit=limit + 1, include_session_ids=target_sids) if th["session_id"] not in hidden_ids]
     can_match_pending = len(threads) <= limit
@@ -953,20 +1067,16 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
 
     sessions = []
     by_sid = {}
-    for th in threads:
-        turns = parse_rollout(th["rollout_path"])
-        if not turns:
-            continue
-        for tr in turns:
-            tr["dispatcher_model"] = ""
 
-        model = th["model"] or next((t["model"] for t in reversed(turns) if t["model"]), "unknown")
-        effort = th["effort"] or next((t["effort"] for t in reversed(turns) if t["effort"]), "")
-        pmeta = _resolve_project_meta(th["session_id"], th["cwd"], desktop_meta)
+    def _build_session_item(th, turns, direction="ag_to_codex", is_desktop=False, db_title="", is_pinned=False):
+        model = th["model"] or next((t["model"] for t in reversed(turns) if t.get("model")), "unknown")
+        effort = th["effort"] or next((t["effort"] for t in reversed(turns) if t.get("effort")), "")
+        pmeta = _resolve_project_meta(th["session_id"], th["cwd"], desktop_meta, is_desktop=is_desktop)
+        title = pmeta["title"] or (db_title.splitlines()[0].strip() if db_title else "")
         item = {
             "session_id": th["session_id"],
             "dispatch_ids": [],
-            "direction": "ag_to_codex",
+            "direction": direction,
             "cwd": th["cwd"],
             "project": pmeta["project"],
             "model": model,
@@ -977,18 +1087,77 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
             "status": turns[-1]["status"],
             "turns": turns,
         }
-        if pmeta["title"]:
-            item["title"] = pmeta["title"]
+        if title:
+            item["title"] = title
+        elif is_desktop:
+            item["title"] = "Codex 对话"
         if pmeta["project_id"]:
             item["project_id"] = pmeta["project_id"]
         if pmeta["project_order"] != 9999:
             item["project_order"] = pmeta["project_order"]
         if pmeta["thread_order"] != 9999:
             item["thread_order"] = pmeta["thread_order"]
-        if pmeta["pinned"]:
+        if pmeta["pinned"] or is_pinned:
             item["pinned"] = True
+        return item
+
+    for th in threads:
+        turns = parse_rollout(th["rollout_path"])
+        if not turns:
+            continue
+        for tr in turns:
+            tr["dispatcher_model"] = ""
+        item = _build_session_item(th, turns, direction="ag_to_codex", is_desktop=False)
         sessions.append(item)
         by_sid[th["session_id"]] = item
+
+    # Load Codex Desktop threads before dispatch matching so dispatches targeting a Desktop thread attach cleanly to it.
+    desktop_threads = collect_desktop_threads(limit=120, include_session_ids=target_sids | dispatched_sids)
+    full_parse_sids = set(target_sids) | dispatched_sids
+    deferred_desktop = []
+    for dt in desktop_threads:
+        sid = dt["session_id"]
+        if sid in by_sid or sid in hidden_ids:
+            continue
+        if sid in full_parse_sids:
+            pmeta = _resolve_project_meta(sid, dt["cwd"], desktop_meta, is_desktop=True)
+            title = pmeta["title"] or (dt["db_title"].splitlines()[0].strip() if dt["db_title"] else "") or "Codex 对话"
+            turns = parse_rollout(dt["rollout_path"]) if dt["rollout_path"] else []
+            if not turns:
+                turns = [{
+                    "turn_id": "summary",
+                    "started_ms": to_epoch_ms(dt["created_at"]),
+                    "started_fmt": fmt_ts(dt["created_at"]),
+                    "ended_fmt": fmt_ts(dt["updated_at"]),
+                    "duration_s": None,
+                    "status": "completed",
+                    "model": dt["model"] or "codex",
+                    "dispatcher_model": "",
+                    "effort": dt["effort"] or "",
+                    "cwd": dt["cwd"],
+                    "prompt": title,
+                    "final_message": "",
+                    "events": [],
+                    "files": [],
+                    "cmd_count": 0,
+                    "tokens": None,
+                    "is_summary": True,
+                }]
+            for tr in turns:
+                tr.setdefault("dispatcher_model", "")
+            item = _build_session_item(
+                dt,
+                turns,
+                direction="ag_to_codex" if sid in dispatched_sids else "codex_local",
+                is_desktop=True,
+                db_title=dt["db_title"],
+                is_pinned=dt.get("is_pinned", False),
+            )
+            item["source"] = dt["source"]
+            sessions.append(item)
+            by_sid[sid] = item
+        else:
+            deferred_desktop.append(dt)
 
     matched_turns = set()
     pending = []
@@ -1001,17 +1170,24 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
             session["dispatch_ids"].append(dispatch_id)
         if status == "failed" and turn["status"] != "aborted":
             turn["status"] = "failed"
+        elif status == "aborted" and turn["status"] == "running":
+            turn["status"] = "aborted"
 
     dispatches.sort(key=lambda d: to_epoch_ms(d.get("started_at")) or 0, reverse=True)
     for d in dispatches:
         status = d.get("status")
+        if status == "running" and d.get("pid") and not _is_pid_alive(d.get("pid")):
+            status = "aborted"
         try:
-            if int(d.get("exit_code") or 0) != 0:
+            if int(d.get("exit_code") or 0) != 0 and status != "aborted":
                 status = "failed"
         except (TypeError, ValueError):
             pass
         sid = d.get("session_id") or ""
         d_ms = to_epoch_ms(d.get("started_at")) or 0
+        if d.get("is_stop_command"):
+            pending.append((d, "aborted", sid, d_ms))
+            continue
         session = by_sid.get(sid)
         if session:
             rollout_turns = session["turns"]
@@ -1061,20 +1237,21 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
             continue
         session = by_sid.get(sid)
         cwd = clean_path(d.get("target_root", ""))
+        is_stop = bool(d.get("is_stop_command"))
         turn = {
             "turn_id": "pending-" + d["dispatch_id"] if session and d.get("dispatch_id") else "pending",
             "dispatch_id": d.get("dispatch_id") or "",
             "started_ms": d_ms,
             "started_fmt": fmt_ts(d.get("started_at")),
-            "ended_fmt": "-",
-            "duration_s": None,
+            "ended_fmt": fmt_ts(d.get("ended_at")) if is_stop else "-",
+            "duration_s": 0 if is_stop else None,
             "status": status,
-            "model": d.get("model") or "config default",
+            "model": d.get("model") or (session.get("model") if session else "") or "config default",
             "dispatcher_model": d.get("dispatcher_model") or "",
-            "effort": d.get("effort") or "medium",
+            "effort": d.get("effort") or (session.get("effort") if session else "") or "medium",
             "cwd": cwd,
             "prompt": strip_discipline_footer(d.get("prompt_preview") or ""),
-            "final_message": "",
+            "final_message": str(d.get("stop_reply") or "") if is_stop else "",
             "events": [{"kind": "commentary", "ts": fmt_ts(d.get("started_at")), "text": "任务已派发，等待 Codex 启动并写入事件流..."}] if status == "running" else [],
             "files": [],
             "cmd_count": 0,
@@ -1082,18 +1259,23 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
         }
         if session:
             turns = session["turns"]
+            if is_stop:
+                for prev_t in turns:
+                    if prev_t.get("status") == "running":
+                        prev_t["status"] = "aborted"
             turns.append(turn)
             turns.sort(key=lambda t: t.get("started_ms") or 0)
             attach(session, turn, d, status)
             if turns[-1] is turn and not (session["status"] == "aborted" and status == "running"):
                 session.update(status=status, updated_fmt=turn["started_fmt"], updated_ms=d_ms)
             continue
+        pmeta = _resolve_project_meta(sid, cwd, desktop_meta)
         session = {
             "session_id": sid or d.get("dispatch_id") or "pending",
             "dispatch_ids": [d["dispatch_id"]] if d.get("dispatch_id") else [],
             "direction": "ag_to_codex",
             "cwd": cwd,
-            "project": pathlib.Path(cwd).name if cwd else "unknown",
+            "project": pmeta["project"],
             "model": turn["model"],
             "effort": turn["effort"],
             "updated_fmt": turn["started_fmt"],
@@ -1102,9 +1284,22 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
             "status": status,
             "turns": [turn],
         }
+        if pmeta["project_id"]:
+            session["project_id"] = pmeta["project_id"]
+        if pmeta["project_order"] != 9999:
+            session["project_order"] = pmeta["project_order"]
         sessions.insert(0, session)
         if sid:
             by_sid[sid] = session
+
+    # Ensure if a session's last turn is aborted (e.g. after stop command), no earlier turn stays running
+    for session in sessions:
+        turns = session.get("turns") or []
+        if turns and turns[-1].get("status") == "aborted":
+            for t in turns:
+                if t.get("status") == "running":
+                    t["status"] = "aborted"
+            session["status"] = "aborted"
 
     sessions.sort(key=lambda s: (s.get("status") == "running", int(s.get("updated_ms") or 0)), reverse=True)
     visible = sessions[:limit]
@@ -1114,58 +1309,35 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
                                           include_dispatch_id in session["dispatch_ids"]))):
             visible.append(session)
 
-    # Merge Codex Desktop (non-exec) threads preserving Codex project order and thread titles.
-    desktop_threads = collect_desktop_threads(limit=120, include_session_ids=target_sids)
-    full_parse_sids = set(target_sids)
-    for dt in desktop_threads:
+    # Append remaining unselected Codex Desktop threads as lightweight summaries.
+    for dt in deferred_desktop:
         sid = dt["session_id"]
         if sid in by_sid or sid in hidden_ids:
             continue
         pmeta = _resolve_project_meta(sid, dt["cwd"], desktop_meta, is_desktop=True)
         title = pmeta["title"] or (dt["db_title"].splitlines()[0].strip() if dt["db_title"] else "") or "Codex 对话"
-        turns = parse_rollout(dt["rollout_path"]) if (sid in full_parse_sids and dt["rollout_path"]) else []
-        if not turns:
-            turns = [{
-                "turn_id": "summary",
-                "started_ms": to_epoch_ms(dt["created_at"]),
-                "started_fmt": fmt_ts(dt["created_at"]),
-                "ended_fmt": fmt_ts(dt["updated_at"]),
-                "duration_s": None,
-                "status": "completed",
-                "model": dt["model"] or "codex",
-                "dispatcher_model": "",
-                "effort": dt["effort"] or "",
-                "cwd": dt["cwd"],
-                "prompt": title,
-                "final_message": "",
-                "events": [],
-                "files": [],
-                "cmd_count": 0,
-                "tokens": None,
-                "is_summary": True,
-            }]
-        for tr in turns:
-            tr.setdefault("dispatcher_model", "")
-        visible.append({
-            "session_id": sid,
-            "dispatch_ids": [],
-            "direction": "codex_local",
-            "source": dt["source"],
-            "title": title,
+        turns = [{
+            "turn_id": "summary",
+            "started_ms": to_epoch_ms(dt["created_at"]),
+            "started_fmt": fmt_ts(dt["created_at"]),
+            "ended_fmt": fmt_ts(dt["updated_at"]),
+            "duration_s": None,
+            "status": "completed",
+            "model": dt["model"] or "codex",
+            "dispatcher_model": "",
+            "effort": dt["effort"] or "",
             "cwd": dt["cwd"],
-            "project": pmeta["project"],
-            "project_id": pmeta["project_id"],
-            "project_order": pmeta["project_order"],
-            "thread_order": pmeta["thread_order"],
-            "pinned": pmeta["pinned"] or dt.get("is_pinned", False),
-            "model": dt["model"] or next((t["model"] for t in reversed(turns) if t.get("model")), "unknown"),
-            "effort": dt["effort"] or next((t["effort"] for t in reversed(turns) if t.get("effort")), ""),
-            "updated_fmt": fmt_ts(dt["updated_at"]),
-            "updated_ms": to_epoch_ms(dt["updated_at"]),
-            "tokens_used": dt["tokens_used"],
-            "status": turns[-1]["status"],
-            "turns": turns,
-        })
+            "prompt": title,
+            "final_message": "",
+            "events": [],
+            "files": [],
+            "cmd_count": 0,
+            "tokens": None,
+            "is_summary": True,
+        }]
+        item = _build_session_item(dt, turns, direction="codex_local", is_desktop=True, db_title=dt["db_title"], is_pinned=dt.get("is_pinned", False))
+        item["source"] = dt["source"]
+        visible.append(item)
 
     order_map = {pid: idx for idx, pid in enumerate(desktop_meta["project_order"])}
     projects = []

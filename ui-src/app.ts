@@ -844,11 +844,15 @@ function render(focusedTurn?: Turn): void {
       <div class="thread-title-group" title="${esc(sess.cwd)}">
         <div class="thread-title-row">
           <span class="thread-name">${esc(sess.project)} · ${esc(sessionDisplayTitle(sess))}</span>
-          ${sess.status === 'running' ? '<span class="header-run-dot" title="执行中"></span>' : ''}
+          ${sess.status === 'running' ? '<span class="header-run-dot" title="执行中"></span><button id="stop-task-btn" class="stop-task-btn" type="button">停止任务</button>' : ''}
           ${isBound ? '<span class="bind-pill">已绑定为当前任务对话 <button id="unbind-thread-btn" class="unbind-btn" type="button">解除</button></span>' : ''}
         </div>
         <div class="thread-sub">${esc(subBits.join('  ·  '))}</div>
       </div>`;
+    const stopBtn = document.getElementById('stop-task-btn');
+    if (stopBtn) {
+      stopBtn.onclick = () => void callPluginTool('stop_codex_task', { session_id: sess.session_id, reason: '停止工作' });
+    }
     const unbindBtn = document.getElementById('unbind-thread-btn');
     if (unbindBtn) {
       unbindBtn.onclick = () => void bindActiveThread('');

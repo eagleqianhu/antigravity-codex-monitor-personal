@@ -31,14 +31,18 @@ if (-not $codex) {
 if (-not $codex) { throw 'codex not found on PATH' }
 $userHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 $codexHomeDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $userHome '.codex' }
-if (-not $ResumeSessionId -and -not $NewSession) {
+if (-not $NewSession) {
     $activeFile = Join-Path $codexHomeDir 'antigravity-active-thread.json'
     if (Test-Path -LiteralPath $activeFile) {
         try {
             $activeObj = [IO.File]::ReadAllText($activeFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
             if ($activeObj.session_id) {
-                $ResumeSessionId = [string]$activeObj.session_id
-                if (-not $TargetPath -and $activeObj.cwd) { $TargetPath = [string]$activeObj.cwd }
+                if (-not $ResumeSessionId) {
+                    $ResumeSessionId = [string]$activeObj.session_id
+                }
+                if ($ResumeSessionId -eq [string]$activeObj.session_id -and $activeObj.cwd -and (Test-Path -LiteralPath $activeObj.cwd)) {
+                    $TargetPath = [string]$activeObj.cwd
+                }
             }
         } catch {}
     }
@@ -124,7 +128,7 @@ $arguments += @('--json','-')
 $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $userHome '.codex' }
 [IO.Directory]::CreateDirectory($codexHome) | Out-Null
 $logPath = Join-Path $codexHome 'codex-worker-dispatches.json'
-$entry = @{dispatch_id=$DispatchId; direction='ag_to_codex'; session_id=$ResumeSessionId; target_root=$target; mode=$Mode; sandbox=$Sandbox; model=$Model; effort=$Effort; started_at=[DateTime]::UtcNow.ToString('o'); prompt_preview=$Prompt.Substring(0,[Math]::Min(4000,$Prompt.Length)); status='running'}
+$entry = @{dispatch_id=$DispatchId; direction='ag_to_codex'; session_id=$ResumeSessionId; target_root=$target; mode=$Mode; sandbox=$Sandbox; model=$Model; effort=$Effort; pid=$PID; started_at=[DateTime]::UtcNow.ToString('o'); prompt_preview=$Prompt.Substring(0,[Math]::Min(4000,$Prompt.Length)); status='running'}
 function Update-Dispatch {
     $lockPath = "$logPath.lock"
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
@@ -158,6 +162,7 @@ function Update-Dispatch {
 }
 Update-Dispatch
 Write-Output "DISPATCH_ID: $DispatchId`nSESSION_ID: $ResumeSessionId`nWORKDIR: $target`nMODEL: $Model`nEFFORT: $Effort"
+$exitCode = $null
 $old = $ErrorActionPreference
 Push-Location -LiteralPath $target
 try {
@@ -178,6 +183,10 @@ try {
 } finally {
     Pop-Location
     $ErrorActionPreference = $old
+    if ($null -eq $exitCode) {
+        $entry.status = 'aborted'
+        try { Update-Dispatch } catch {}
+    }
 }
 $entry.status = if ($exitCode -eq 0) { 'completed' } else { 'failed' }
 $entry.exit_code = $exitCode

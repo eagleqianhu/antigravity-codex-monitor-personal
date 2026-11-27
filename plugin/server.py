@@ -321,6 +321,30 @@ def manage_codex_thread(action: str, session_id: str = "", project_id: str = "",
     )
 
 
+@mcp.tool(
+    name="stop_codex_task",
+    title="Stop Running Codex Task",
+    description="Stop a running Codex task and record the stop command (e.g. '停止工作') in Codex Monitor so the thread transitions immediately to aborted.",
+    meta={"ui": {"resourceUri": APP_URI}},
+)
+def stop_codex_task(dispatch_id: str = "", session_id: str = "", reason: str = "停止工作") -> CallToolResult:
+    try:
+        res = dashboard_server_loader.stop_codex_dispatches(
+            dispatch_id=dispatch_id,
+            session_id=session_id,
+            reason=reason,
+        )
+        sid = res.get("session_id") or session_id
+        fp = _fingerprint(15, sid, dispatch_id)
+        state = _compact_state(limit=15, session_id=sid, dispatch_id=dispatch_id, fingerprint=fp)
+    except Exception as exc:
+        return _state_error(exc)
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Stopped Codex task ({res.get('reason', reason)})")],
+        structuredContent=state,
+    )
+
+
 @mcp.resource(
     APP_URI,
     name="Codex Monitor UI",

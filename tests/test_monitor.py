@@ -173,6 +173,33 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(state['sessions'][0]['pinned'])
         self.assertIsNone(d.save_active_thread(''))
 
+    def test_stop_codex_dispatches_and_dead_pid_aborts(self):
+        d = self.dashboard
+        start = '2026-11-27T08:00:00Z'
+        self.write_rollout('s-stop', (start, 'turn_context', {'turn_id': 't1'}),
+                           (start, 'event_msg', {'type': 'item_completed', 'turn_id': 't1', 'item': {'type': 'UserMessage', 'content': [{'text': 'Run job'}]}}))
+        d.DISPATCH_LOG.write_text(json.dumps([{
+            'dispatch_id': 'd-run',
+            'direction': 'ag_to_codex',
+            'session_id': 's-stop',
+            'target_root': '/workspace/demo',
+            'started_at': start,
+            'prompt_preview': 'Run job',
+            'status': 'running',
+            'pid': 99999999,
+        }]), encoding='utf-8')
+        with patch.object(d, '_is_pid_alive', return_value=False):
+            st_dead = d.build_state()
+        self.assertEqual(st_dead['sessions'][0]['status'], 'aborted')
+
+        d.stop_codex_dispatches(dispatch_id='d-run', session_id='s-stop', reason='停止工作')
+        st_stopped = d.build_state()
+        sess = st_stopped['sessions'][0]
+        self.assertEqual(sess['status'], 'aborted')
+        self.assertEqual(sess['turns'][-1]['prompt'], '停止工作')
+        self.assertEqual(sess['turns'][-1]['status'], 'aborted')
+        self.assertIn('已收到停止指令', sess['turns'][-1]['final_message'])
+
     def test_dispatch_migrates_and_resumes_with_a_new_id_tail_check(self):
         start, resumed = '2026-11-26T10:00:00Z', '2026-11-26T10:01:00Z'
         first = {'dispatch_id':'first', 'session_id':'sid', 'status':'completed', 'started_at':start, 'target_root':'/workspace/demo', 'prompt_preview':'Inspect cache', 'dispatcher_model':'dispatcher'}

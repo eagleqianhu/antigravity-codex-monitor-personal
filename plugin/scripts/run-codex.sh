@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-target='' prompt='' prompt_file='' resume='' mode=write effort=medium model='' in_place=0 sandbox=''
+target='' prompt='' prompt_file='' resume='' mode=write effort=medium model='' in_place=0 new_session=0 sandbox=''
 dispatch_id='' dispatch_supplied=0
 while (($#)); do
   case "$1" in
@@ -8,6 +8,7 @@ while (($#)); do
     --prompt-file) prompt_file=${2:?}; shift 2;; --resume) resume=${2:?}; shift 2;;
     --mode) mode=${2:?}; shift 2;; --effort) effort=${2:?}; shift 2;;
     --model) model=${2?}; shift 2;; --in-place) in_place=1; shift;;
+    --new-session) new_session=1; shift;;
     --sandbox) sandbox=${2?}; shift 2;;
     --dispatch-id) dispatch_id=${2?}; dispatch_supplied=1; shift 2;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2;;
@@ -74,12 +75,14 @@ h = pathlib.Path(os.environ["CODEX_HOME"])
 af = h / "antigravity-active-thread.json"
 cf = h / "antigravity-codex-config.json"
 out = []
-if not os.environ.get("CUR_RESUME") and af.is_file():
+if not os.environ.get("CUR_NEW_SESSION") and af.is_file():
     try:
         d = json.loads(af.read_text("utf-8-sig"))
         if d.get("session_id"):
-            out.append("resume=" + shlex.quote(str(d["session_id"])))
-            if not os.environ.get("CUR_TARGET") and d.get("cwd"):
+            cur_res = os.environ.get("CUR_RESUME") or str(d["session_id"])
+            if not os.environ.get("CUR_RESUME"):
+                out.append("resume=" + shlex.quote(cur_res))
+            if cur_res == str(d["session_id"]) and d.get("cwd") and os.path.isdir(str(d["cwd"])):
                 out.append("target=" + shlex.quote(str(d["cwd"])))
     except Exception: pass
 if cf.is_file():
@@ -91,7 +94,7 @@ if cf.is_file():
             out.append("effort=" + shlex.quote(str(d["effort"])))
     except Exception: pass
 print("\n".join(out))
-' CUR_RESUME="$resume" CUR_TARGET="$target" CUR_MODEL="$model" CUR_EFFORT="$effort")"
+' CUR_RESUME="$resume" CUR_TARGET="$target" CUR_MODEL="$model" CUR_EFFORT="$effort" CUR_NEW_SESSION="${new_session:-0}")"
 fi
 started=$("$python" -c 'from datetime import datetime,timezone; print(datetime.now(timezone.utc).isoformat())')
 is_git=0

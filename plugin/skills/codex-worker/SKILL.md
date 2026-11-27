@@ -11,13 +11,15 @@ description: >-
 
 Delegate well-scoped implementation, refactoring, testing, or read-only architecture review tasks to the local official `codex` CLI via the bundled cross-platform wrapper scripts, while Antigravity stays responsible for planning, diff inspection, independent verification, and user-facing communication.
 
-## Mandatory Visibility
+## Mandatory Visibility & Bound-Thread / Stop Rules
 
 Whenever you dispatch a task to Codex (Round 1 or Round 2):
 
 1. Pre-generate a unique `dispatch_id` (e.g., `dispatch-YYYYMMDD-HHMMSS-<4hex>`) and pass it to both the launcher script (`-DispatchId` / `--dispatch-id`) and `antigravity-codex-monitor_monitor` / `open_codex_monitor` (`{"dispatch_id": "<DISPATCH_ID>"}`, adding `"session_id": "<SESSION_ID>"` on Round 2 resumes) in the **same turn** so the live **Codex Monitor** side pane locks onto that exact turn immediately. Note: if the user manually closed the side pane earlier in the same conversation, Antigravity's host `aux_pane` policy keeps it closed until reopened from the `+` menu or left sidebar; when open, every call updates and focuses the new `dispatch_id`.
-2. Briefly inform the user in chat about the task goal, target directory, and allowed file scope.
-3. After Codex finishes, inspect the diff/files and run key verification checks independently before reporting back.
+2. **Bound Thread Priority (Important)**: When the user has selected an existing conversation in Codex Monitor (`antigravity-active-thread.json` / `open_codex_monitor` `active_thread`), you MUST continue directly inside that selected conversation (`-ResumeSessionId <active_thread.session_id>` and its `cwd`, or omit `-TargetPath` so the launcher uses the bound thread's project directory). Do **NOT** pass Antigravity's own workspace directory as `-TargetPath` to override the bound thread's project unless the user explicitly passes `-NewSession` / asks to start a new thread in the current workspace.
+3. **Stopping Codex Tasks**: Whenever the user instructs Antigravity to stop/cancel a running Codex task (e.g., "停止工作", "取消任务"), call `antigravity-codex-monitor_monitor` / `stop_codex_task` (`{"session_id": "...", "reason": "停止工作"}`) and kill any active background shell task (`manage_task(kill)`). Never only kill the shell process silently without calling `stop_codex_task`, otherwise Codex Monitor stays stuck on "正在执行" and will not record the stop instruction.
+4. Briefly inform the user in chat about the task goal, target directory, and allowed file scope.
+5. After Codex finishes, inspect the diff/files and run key verification checks independently before reporting back.
 
 ## Guardrails
 

@@ -14,6 +14,8 @@
 ## 2. 调度纪律
 
 - **自动弹出/锁定监控面板**：每次派发任务（第 1 轮与第 2 轮）先预生成唯一 `dispatch_id` 传给脚本（`-DispatchId` / `--dispatch-id`），并在同一轮并行调用 `antigravity-codex-monitor_monitor` 的 `open_codex_monitor`（传入 `{"dispatch_id": "..."}`，第 2 轮续跑同时传 `"session_id"`），让右侧栏精准锁定并实时刷新当前任务。
+- **选定对话直连**：若用户在插件侧已选定 Codex 对话（`active_thread`），直接在该选定对话及其原项目目录内继续下发指令，禁止用 Antigravity 当前所在工作区路径覆盖并另建新项目/新对话（除非用户明确要求新建对话）。
+- **停止任务同步**：当用户要求 Codex 停止工作时，必须调用 `antigravity-codex-monitor_monitor` 的 `stop_codex_task`（传入 `{"reason": "停止工作"}` 等，并清理后台命令任务），确保在插件中实时记录停止指令并将状态切换为“已中止”。
 - **安全与隔离边界**：
   - 严格单向调用（Antigravity → 官方 `codex exec`），禁止任何反向调用 `agy`。
   - Git 写任务默认使用 `--worktree` + `workspace-write` 隔离。用户明确要求不受沙箱限制的 CLI 访问时，可为写任务指定 `-Sandbox full-access` / `--sandbox full-access`。合并代码或 `git push` 前必须经用户明确确认。
