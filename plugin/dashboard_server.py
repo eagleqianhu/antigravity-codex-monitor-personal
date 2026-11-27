@@ -188,7 +188,7 @@ def _is_pid_alive(pid):
             STILL_ACTIVE = 259
             handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
             if not handle:
-                return False
+                return ctypes.windll.kernel32.GetLastError() == 5  # ERROR_ACCESS_DENIED means process exists
             try:
                 code = ctypes.c_ulong(0)
                 ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
@@ -1261,7 +1261,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
             turns = session["turns"]
             if is_stop:
                 for prev_t in turns:
-                    if prev_t.get("status") == "running":
+                    if prev_t.get("status") == "running" and (prev_t.get("started_ms") or 0) <= d_ms:
                         prev_t["status"] = "aborted"
             turns.append(turn)
             turns.sort(key=lambda t: t.get("started_ms") or 0)

@@ -200,6 +200,32 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(sess['turns'][-1]['status'], 'aborted')
         self.assertIn('已收到停止指令', sess['turns'][-1]['final_message'])
 
+        # Resuming after an older stop command must stay 'running' while PID is alive
+        later = '2026-11-27T08:05:00Z'
+        self.write_rollout('s-stop',
+                           (start, 'turn_context', {'turn_id': 't1'}),
+                           (start, 'event_msg', {'type': 'item_completed', 'turn_id': 't1', 'item': {'type': 'UserMessage', 'content': [{'text': 'Run job'}]}}),
+                           (start, 'event_msg', {'type': 'turn_aborted', 'turn_id': 't1'}),
+                           (later, 'turn_context', {'turn_id': 't2'}),
+                           (later, 'event_msg', {'type': 'item_completed', 'turn_id': 't2', 'item': {'type': 'UserMessage', 'content': [{'text': 'Continue job'}]}}))
+        cur_entries = json.loads(d.DISPATCH_LOG.read_text(encoding='utf-8'))
+        cur_entries.append({
+            'dispatch_id': 'd-resume',
+            'direction': 'ag_to_codex',
+            'session_id': 's-stop',
+            'target_root': '/workspace/demo',
+            'started_at': later,
+            'prompt_preview': 'Continue job',
+            'status': 'running',
+            'pid': 12345,
+        })
+        d.DISPATCH_LOG.write_text(json.dumps(cur_entries), encoding='utf-8')
+        with patch.object(d, '_is_pid_alive', return_value=True):
+            st_resumed = d.build_state()
+        sess2 = st_resumed['sessions'][0]
+        self.assertEqual(sess2['status'], 'running')
+        self.assertEqual(sess2['turns'][-1]['status'], 'running')
+
     def test_dispatch_migrates_and_resumes_with_a_new_id_tail_check(self):
         start, resumed = '2026-11-26T10:00:00Z', '2026-11-26T10:01:00Z'
         first = {'dispatch_id':'first', 'session_id':'sid', 'status':'completed', 'started_at':start, 'target_root':'/workspace/demo', 'prompt_preview':'Inspect cache', 'dispatcher_model':'dispatcher'}

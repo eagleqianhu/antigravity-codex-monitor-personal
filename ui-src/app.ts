@@ -452,17 +452,26 @@ function renderQuota(): void {
     ${renderWin('7天周额度', rl.secondary)}`;
 }
 
+let lastModelBarKey = '';
+
 function renderModelBar(): void {
   const mSel = document.getElementById('model-select') as HTMLSelectElement | null;
   const eSel = document.getElementById('effort-select') as HTMLSelectElement | null;
   if (!mSel || !eSel) return;
-  const models = state.available_models || [];
+  const models = [...(state.available_models || [])];
   const cfg = state.model_config || { model: '', effort: '' };
+  if (cfg.model && !models.some((m) => m.slug === cfg.model)) {
+    models.unshift({ slug: cfg.model, name: cfg.model, efforts: ['low', 'medium', 'high', 'xhigh'] });
+  }
+  const activeM = models.find((m) => m.slug === cfg.model);
+  const efforts = activeM?.efforts?.length ? activeM.efforts : ['low', 'medium', 'high', 'xhigh'];
+  const key = JSON.stringify([models.map((m) => [m.slug, m.efforts]), cfg.model, cfg.effort]);
+  if (key === lastModelBarKey) return;
+  if (document.activeElement === mSel || document.activeElement === eSel) return;
+  lastModelBarKey = key;
   mSel.innerHTML = `<option value="">默认模型 (自动)</option>` + models
     .map((m) => `<option value="${esc(m.slug)}"${m.slug === cfg.model ? ' selected' : ''}>${esc(m.name)}</option>`)
     .join('');
-  const activeM = models.find((m) => m.slug === cfg.model);
-  const efforts = activeM?.efforts?.length ? activeM.efforts : ['low', 'medium', 'high', 'xhigh'];
   eSel.innerHTML = `<option value="">自动</option>` + efforts
     .map((ef) => `<option value="${esc(ef)}"${ef === cfg.effort ? ' selected' : ''}>${esc(ef)}</option>`)
     .join('');
@@ -845,7 +854,11 @@ function render(focusedTurn?: Turn): void {
         <div class="thread-title-row">
           <span class="thread-name">${esc(sess.project)} · ${esc(sessionDisplayTitle(sess))}</span>
           ${sess.status === 'running' ? '<span class="header-run-dot" title="执行中"></span><button id="stop-task-btn" class="stop-task-btn" type="button">停止任务</button>' : ''}
-          ${isBound ? '<span class="bind-pill">已绑定为当前任务对话 <button id="unbind-thread-btn" class="unbind-btn" type="button">解除</button></span>' : ''}
+          ${
+            isBound
+              ? '<button id="unbind-thread-btn" class="bind-pill" type="button" title="点击解除当前对话绑定">已绑定为当前任务对话 · 解除</button>'
+              : '<button id="bind-thread-btn" class="bind-pill is-unbound" type="button" title="点击将该对话设为 Antigravity 当前任务对话">设为当前任务对话</button>'
+          }
         </div>
         <div class="thread-sub">${esc(subBits.join('  ·  '))}</div>
       </div>`;
@@ -856,6 +869,10 @@ function render(focusedTurn?: Turn): void {
     const unbindBtn = document.getElementById('unbind-thread-btn');
     if (unbindBtn) {
       unbindBtn.onclick = () => void bindActiveThread('');
+    }
+    const bindBtn = document.getElementById('bind-thread-btn');
+    if (bindBtn) {
+      bindBtn.onclick = () => void bindActiveThread(sess.session_id, sess);
     }
   }
 
@@ -1204,18 +1221,28 @@ function wireControls(): void {
   }
   const mSel = document.getElementById('model-select') as HTMLSelectElement | null;
   const eSel = document.getElementById('effort-select') as HTMLSelectElement | null;
-  const saveModelCfg = () => {
+  const saveModelCfg = (sourceChanged: 'model' | 'effort') => {
     const model = mSel?.value || '';
-    const effort = eSel?.value || '';
-    void callPluginTool('set_codex_model', { model, effort });
+    let effort = eSel?.value || '';
+    const models = state.available_models || [];
+    const activeM = models.find((m) => m.slug === model);
+    if (sourceChanged === 'model' && activeM && effort && !activeM.efforts.includes(effort)) {
+      effort = '';
+    }
+    state.model_config = { model, effort };
+    lastModelBarKey = '';
+    if (document.activeElement === mSel) (mSel as HTMLElement).blur();
+    if (document.activeElement === eSel) (eSel as HTMLElement).blur();
+    renderModelBar();
+    void callPluginTool('set_codex_model', { model, effort, session_id: selectedSid || '' });
     if (app) {
       void app.updateModelContext({
-        content: [{ type: 'text', text: `Codex Monitor 默认模型已设为：${model || '自动'}（推理等级：${effort || '自动'}）。若用户在命令中显式指定了模型，仍以用户命令为准。` }],
+        content: [{ type: 'text', text: `用户在 Codex Monitor 中手动切换了默认模型：${model || '自动'}（推理等级：${effort || '自动'}）。若用户未在聊天命令中显式指定其他模型，请不要传 -Model/-Effort 覆盖该设置。` }],
       }).catch(() => {});
     }
   };
-  if (mSel) mSel.onchange = saveModelCfg;
-  if (eSel) eSel.onchange = saveModelCfg;
+  if (mSel) mSel.onchange = () => saveModelCfg('model');
+  if (eSel) eSel.onchange = () => saveModelCfg('effort');
 
   const newProjBtn = document.getElementById('new-proj-btn');
   if (newProjBtn) {

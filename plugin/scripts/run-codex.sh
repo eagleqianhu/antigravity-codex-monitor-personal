@@ -113,7 +113,7 @@ if [[ -n "$resume" ]]; then args+=(resume "$resume"); fi
 args+=(--json -)
 session=$resume
 update() {
-  printf '%s\n%s' "$dispatch_id" "$prompt" | MONITOR_TARGET="$target" MONITOR_MODE="$mode" MONITOR_SANDBOX="$sandbox" \
+  printf '%s\n%s' "$dispatch_id" "${raw_prompt:-$prompt}" | MONITOR_TARGET="$target" MONITOR_MODE="$mode" MONITOR_SANDBOX="$sandbox" \
     MONITOR_MODEL="$model" MONITOR_EFFORT="$effort" MONITOR_STARTED="$started" MONITOR_SESSION="$session" \
     MONITOR_STATUS="$1" MONITOR_EXIT="${2:-}" "$python" -c '
 import json, os, pathlib, sys, tempfile, time
@@ -165,6 +165,26 @@ finally:
 '
 }
 update running
+raw_prompt=$prompt
+if [[ -n "$resume" ]] || (( is_git && ! in_place && $([[ "$mode" == write ]] && echo 1 || echo 0) )); then
+  rule_prefix=$("$python" -c '
+import pathlib, sys
+target = pathlib.Path(sys.argv[1])
+blocks = []
+for rel in ("AGENTS.md", ".codex/AGENTS.md"):
+    fp = target / rel
+    if fp.is_file():
+        try:
+            txt = fp.read_text("utf-8", errors="replace").strip()
+            if txt:
+                if len(txt) > 12000: txt = txt[:12000] + "\n... (truncated)"
+                blocks.append(f"[{fp}]\n{txt}")
+        except Exception: pass
+if blocks:
+    print("[PROJECT RULES — MUST FOLLOW]\n" + "\n\n".join(blocks) + "\n\n[TASK]\n")
+' "$target")
+  if [[ -n "$rule_prefix" ]]; then prompt="${rule_prefix}${raw_prompt}"; fi
+fi
 printf 'DISPATCH_ID: %s\nSESSION_ID: %s\nWORKDIR: %s\nMODEL: %s\nEFFORT: %s\n' "$dispatch_id" "$resume" "$target" "${model:-config default}" "$effort"
 session_file=$(mktemp "${TMPDIR:-/tmp}/codex-monitor.XXXXXXXX")
 trap 'rm -f "$session_file"' EXIT

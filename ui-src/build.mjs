@@ -175,15 +175,17 @@ html, body {
 }
 .bind-pill {
   display: inline-flex; align-items: center; gap: 6px;
-  padding: 2px 8px; border-radius: 999px; font-size: 11px;
+  padding: 3px 10px; border-radius: 999px; font-size: 11px;
   background: var(--clay-soft); color: var(--clay); font-weight: 500;
   white-space: nowrap; flex-shrink: 0;
+  border: 1px solid color-mix(in srgb, var(--clay) 28%, transparent);
+  cursor: pointer; transition: background .15s, color .15s, border-color .15s;
 }
-.unbind-btn {
-  border: 0; background: transparent; color: var(--clay); cursor: pointer;
-  font-size: 11px; padding: 0 2px; text-decoration: underline;
-  white-space: nowrap; flex-shrink: 0;
+.bind-pill:hover { background: var(--clay); color: #fff; border-color: var(--clay); }
+.bind-pill.is-unbound {
+  background: var(--surface-warm); color: var(--ink-2); border-color: var(--border-soft);
 }
+.bind-pill.is-unbound:hover { background: var(--surface); color: var(--ink); border-color: var(--border); }
 .stop-task-btn {
   padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
   border: 1px solid var(--crimson); background: var(--crimson-soft); color: var(--crimson);

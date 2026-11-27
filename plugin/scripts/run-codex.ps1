@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$TargetPath='',
     [ValidateSet('read-only','write')][string]$Mode='write',
@@ -59,6 +59,7 @@ if (-not $Model -or -not $PSBoundParameters.ContainsKey('Effort')) {
 }
 if ($PromptFile) { $Prompt = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $PromptFile).Path, [Text.Encoding]::UTF8) }
 if (-not $Prompt.Trim()) { throw 'Provide -Prompt or -PromptFile' }
+$rawPrompt = $Prompt
 
 function Resolve-ScratchPath([string]$Path, [int]$LinkDepth=0) {
     $parent = [IO.Path]::GetDirectoryName($Path)
@@ -128,7 +129,29 @@ $arguments += @('--json','-')
 $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $userHome '.codex' }
 [IO.Directory]::CreateDirectory($codexHome) | Out-Null
 $logPath = Join-Path $codexHome 'codex-worker-dispatches.json'
-$entry = @{dispatch_id=$DispatchId; direction='ag_to_codex'; session_id=$ResumeSessionId; target_root=$target; mode=$Mode; sandbox=$Sandbox; model=$Model; effort=$Effort; pid=$PID; started_at=[DateTime]::UtcNow.ToString('o'); prompt_preview=$Prompt.Substring(0,[Math]::Min(4000,$Prompt.Length)); status='running'}
+$entry = @{dispatch_id=$DispatchId; direction='ag_to_codex'; session_id=$ResumeSessionId; target_root=$target; mode=$Mode; sandbox=$Sandbox; model=$Model; effort=$Effort; pid=$PID; started_at=[DateTime]::UtcNow.ToString('o'); prompt_preview=$rawPrompt.Substring(0,[Math]::Min(4000,$rawPrompt.Length)); status='running'}
+if ($ResumeSessionId -or ($isGit -and $Mode -eq 'write' -and -not $InPlace)) {
+    $ruleFiles = @()
+    foreach ($rf in @('AGENTS.md', '.codex\AGENTS.md')) {
+        $cand = Join-Path $target $rf
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { $ruleFiles += $cand }
+    }
+    if ($ruleFiles.Count -gt 0) {
+        $ruleBlocks = @()
+        foreach ($rf in $ruleFiles) {
+            try {
+                $txt = [IO.File]::ReadAllText($rf, [Text.Encoding]::UTF8).Trim()
+                if ($txt) {
+                    if ($txt.Length -gt 12000) { $txt = $txt.Substring(0, 12000) + "`n... (truncated)" }
+                    $ruleBlocks += "[$rf]`n$txt"
+                }
+            } catch {}
+        }
+        if ($ruleBlocks.Count -gt 0) {
+            $Prompt = "[PROJECT RULES — MUST FOLLOW]`n" + ($ruleBlocks -join "`n`n") + "`n`n[TASK]`n" + $rawPrompt
+        }
+    }
+}
 function Update-Dispatch {
     $lockPath = "$logPath.lock"
     $deadline = [DateTime]::UtcNow.AddSeconds(10)

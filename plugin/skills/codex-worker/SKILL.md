@@ -25,32 +25,33 @@ Whenever you dispatch a task to Codex (Round 1 or Round 2):
 
 1. **Single-direction delegation and safe defaults**. All dispatches go from Antigravity to the official `codex exec` CLI. Reviews in `read-only` mode use the `read-only` sandbox. Write tasks default to `workspace-write`. For trusted write tasks that require network or unrestricted local tool access, use `-Sandbox full-access` / `--sandbox full-access` only when the user explicitly opts in. Read-only mode requires the `read-only` sandbox.
 2. **Git worktree isolation**: For Git repositories, `write` tasks run inside an isolated `--worktree` by default so the main working tree stays untouched (pass `-InPlace` / `--in-place` only when explicitly requested). Non-Git folders automatically use `--skip-git-repo-check`.
-3. **Effort tiers**:
+3. **Model & Effort Selection**: Omit `-Model` / `--model` and `-Effort` / `--effort` by default so the user's selection in the Codex Monitor UI (`antigravity-codex-config.json`) takes effect automatically. Only pass `-Model` / `-Effort` when the user explicitly requests a specific model or reasoning tier in chat.
+4. **Project `.md` Rules Preservation**: Never instruct Codex to ignore or bypass project `AGENTS.md` / `.md` rules; the launcher scripts automatically carry `AGENTS.md` into resumed sessions and Git worktrees.
+5. **Effort tiers (only when explicitly overridden)**:
    - `low`: strictly mechanical, zero-ambiguity edits.
    - `medium` (default): daily helper scripts, unit tests, single-module bug fixes, small features, read-only architecture reviews.
    - `high`: multi-file features, refactors, tricky debugging.
    - `xhigh`: high-stakes core algorithms, security, or concurrency logic only.
-4. **Silent executor prompt**: Instruct Codex to edit ONLY the specified scope, run the exact verification command(s), avoid unsolicited prose/docs, and return a terse summary (changed files + commands + pass/fail).
-5. **2-round cap & human confirmation gate**: At most 1 follow-up retry using the same `SESSION_ID`. Never merge/apply worktree changes or run `git push` without explicit user approval.
+6. **Silent executor prompt**: Instruct Codex to edit ONLY the specified scope, run the exact verification command(s), and return a concise summary (changed files + commands + pass/fail), without contradicting the project's `AGENTS.md`.
+7. **2-round cap & human confirmation gate**: At most 1 follow-up retry using the same `SESSION_ID`. Never merge/apply worktree changes or run `git push` without explicit user approval.
 
 ## Dispatch Commands
 
 Write your scoped task prompt to a temporary file first to avoid shell quoting issues, then invoke the platform script:
 
-In a no-workspace chat, omit `-TargetPath` / `--target-path`. Each dispatch gets a fresh working directory under `~/.gemini/antigravity/scratch/codex-tasks/` by default. Set `ANTIGRAVITY_SCRATCH_DIR` to use a different scratch root. For a follow-up, pass the original `WORKDIR` as the target along with the `SESSION_ID`.
+In a no-workspace chat (or when an active Codex thread is bound in Codex Monitor), omit `-TargetPath` / `--target-path` so the launcher uses the bound thread's project directory or creates a fresh scratch directory.
 
 ### Windows (PowerShell)
 
 ```powershell
-# No-workspace write task
+# Preferred: uses bound Codex Monitor thread & UI-selected model/effort automatically
 powershell -ExecutionPolicy Bypass -File "$HOME\.gemini\config\plugins\antigravity-codex-monitor\scripts\run-codex.ps1" `
   -DispatchId "<DISPATCH_ID>" -PromptFile "<TEMP_PROMPT_FILE>"
 
-# Write task (Git worktree automatically)
+# Explicit new task in a specific project (when no Codex thread is bound, or with -NewSession)
 powershell -ExecutionPolicy Bypass -File "$HOME\.gemini\config\plugins\antigravity-codex-monitor\scripts\run-codex.ps1" `
   -TargetPath "<PROJECT_OR_REPO_ROOT>" `
   -Mode write `
-  -Effort medium `
   -DispatchId "<DISPATCH_ID>" `
   -PromptFile "<TEMP_PROMPT_FILE>"
 
@@ -58,15 +59,12 @@ powershell -ExecutionPolicy Bypass -File "$HOME\.gemini\config\plugins\antigravi
 powershell -ExecutionPolicy Bypass -File "$HOME\.gemini\config\plugins\antigravity-codex-monitor\scripts\run-codex.ps1" `
   -TargetPath "<PROJECT_OR_REPO_ROOT>" `
   -Mode read-only `
-  -Effort medium `
   -DispatchId "<DISPATCH_ID>" `
   -PromptFile "<TEMP_PROMPT_FILE>"
 
 # Round 2 follow-up (same session)
 powershell -ExecutionPolicy Bypass -File "$HOME\.gemini\config\plugins\antigravity-codex-monitor\scripts\run-codex.ps1" `
-  -TargetPath "<PROJECT_OR_REPO_ROOT>" `
   -Mode write `
-  -Effort medium `
   -DispatchId "<DISPATCH_ID>" `
   -ResumeSessionId "<SESSION_ID>" `
   -PromptFile "<ROUND_2_PROMPT_FILE>"

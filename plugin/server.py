@@ -248,11 +248,11 @@ def select_codex_thread(session_id: str = "", cwd: str = "", title: str = "", pr
     description="Set default model and reasoning effort used when Antigravity dispatches to Codex (overridden if user explicitly specifies a model in their command).",
     meta=APP_ONLY_META,
 )
-def set_codex_model(model: str = "", effort: str = "") -> CallToolResult:
+def set_codex_model(model: str = "", effort: str = "", session_id: str = "") -> CallToolResult:
     try:
         cfg = dashboard_server_loader.save_codex_model_config(model=model, effort=effort)
-        fp = _fingerprint(15, "", "")
-        state = _compact_state(limit=15, fingerprint=fp)
+        fp = _fingerprint(15, session_id, "")
+        state = _compact_state(limit=15, session_id=session_id, fingerprint=fp)
     except Exception as exc:
         return _state_error(exc)
     return CallToolResult(
