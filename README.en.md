@@ -10,6 +10,13 @@
 
 For detailed project introduction, architecture, and documentation, please refer to the original project: [Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor).
 
+## Changelog (v1.2)
+
+- **Fix false "aborted" status after resume**: Added timestamp boundaries when applying stop commands so resumed runs correctly display as running.
+- **Single-button thread binding toggle**: Combined the bound indicator and unbind action into a single clickable pill button (also supports one-click binding when unbound).
+- **Fix manual model/effort override after switching threads**: Prevented 0.8s polling from resetting focused dropdowns, updated effort options immediately, and avoided hardcoded `-Effort` overrides in skill templates.
+- **Preserve project `.md` rules**: Automatically forward project `AGENTS.md` / `.codex/AGENTS.md` guidelines on `resume` and Git `worktree` dispatches.
+
 ## Changelog (v1.1)
 
 - **Bound-thread project isolation**: Dispatching from a different Antigravity workspace while a Codex conversation is selected now continues directly inside that selected conversation and its original project directory instead of creating a new project/thread.
