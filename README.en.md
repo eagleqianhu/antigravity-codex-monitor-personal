@@ -1,4 +1,4 @@
-# antigravity-codex-monitor自用修改版 (Personal Fork)
+# antigravity × codex (Personal Fork of antigravity-codex-monitor)
 
 [简体中文](./README.md) · **English**
 
@@ -6,9 +6,24 @@
 > **Original Project Attribution & Disclaimer**  
 > - **Original Project**: `Lyl101010/antigravity-codex-monitor`  
 > - **Original URL**: https://github.com/Lyl101010/antigravity-codex-monitor  
-> - **Notice**: This repository is a **personal modified version** built on top of the original project above. It is shared as-is for personal use only—**no warranty and no responsibility for any bugs or issues**. For the upstream release, please visit [Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor).
+> - **Notice**: This repository is a **personal modified version** (displayed as `antigravity × codex`) built on top of the original project above. It is shared as-is for personal use only—**no warranty and no responsibility for any bugs or issues**. For the upstream release, please visit [Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor).
 
 For detailed project introduction, architecture, and documentation, please refer to the original project: [Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor).
+
+## Changelog (v1.3)
+
+### Bug Fixes
+- **Fix missing Codex quota ("No record")**: Skip empty `limit_id: "premium"` rate-limit events emitted by newer Codex builds so valid 5h/7d windows are no longer overwritten.
+- **Fix stale quota on refresh**: Query live rate limits via `codex app-server` (`account/rateLimits/read`) and prefer the newest timestamp so quota updates immediately even after a reset window with no new turns.
+- **Fix thread switching & "Bind as active task" in HTTP embed mode**: Added `session_id` query support, `last_fingerprint` polling deduplication (preventing 800ms DOM rebuilds from dropping clicks), `POST /api/action` endpoints, and optimistic UI updates.
+- **Fix false/unclear "Failed" status**: Distinguish `usage_limit_exceeded` as an amber **"Rate Limit Reached"** badge with the exact reset message, and avoid overwriting cleanly completed rollout turns with non-zero wrapper exit codes.
+- **Fix model dropdown & effort truncation**: Resolved minified identifier collision in model name formatting and widened the effort selector pill so `medium` never truncates.
+
+### New Features
+- **Rebranded as `antigravity × codex` with unified single icon**: Updated plugin display name to `antigravity × codex` and merged the dual medallions into a single unified badge SVG.
+- **Plan-aware reasoning effort filtering**: Automatically detects `plan_type` (`plus` vs `pro`/`enterprise`), hiding unavailable `max` for Plus accounts (showing 5 levels: `low / medium / high / xhigh / ultra`) while exposing all 6 levels for Pro accounts; updated `run-codex.ps1` validation accordingly.
+- **Native GPT-style Model, Effort Slider & Manual Fast Mode dock**: Consolidated lightning Fast Mode, model picker, and reasoning effort into a single bottom-right capsule (`GPT-6.2 Sol 中`, switching to `选择推理强度` when expanded) opening a native-style popover with the classic blue **sliding effort bar** (drag/click/keyboard, one-click reset) and native model picker menu (`选择模型` / `默认 · 推荐模型集`). Lightning Fast Mode defaults to OFF, is never auto-enabled, and passes `-c service_tier="fast"` only when manually toggled on.
+- **UI cleanup & visual polish**: Removed the cramped sidebar model bar and redundant top-right "Live Sync" / refresh buttons (supporting `?refresh_quota=1` for single-click refresh); simplified sidebar icons to a single Gemini star with compact model names; polished equal-width icon action buttons and capsule dark/light mode toggle.
 
 ## Changelog (v1.2)
 

@@ -33,8 +33,8 @@ PANE_META = {
     "ui": {"resourceUri": APP_URI},
     "com.google.antigravity/ui": {
         "entrypoints": [
-            {"type": "aux_pane", "title": "antigravity-codex-monitor"},
-            {"type": "global", "title": "antigravity-codex-monitor"},
+            {"type": "aux_pane", "title": "antigravity × codex"},
+            {"type": "global", "title": "antigravity × codex"},
         ]
     },
 }
@@ -173,7 +173,7 @@ def _state_error(exc):
 
 @mcp.tool(
     name="open_codex_monitor",
-    title="antigravity-codex-monitor",
+    title="antigravity × codex",
     description="Open or refresh the live Codex Mission Control panel in Antigravity's side pane to watch Codex CLI (codex exec) tasks in real time.",
     meta=PANE_META,
 )
@@ -248,15 +248,15 @@ def select_codex_thread(session_id: str = "", cwd: str = "", title: str = "", pr
     description="Set default model and reasoning effort used when Antigravity dispatches to Codex (overridden if user explicitly specifies a model in their command).",
     meta=APP_ONLY_META,
 )
-def set_codex_model(model: str = "", effort: str = "", session_id: str = "") -> CallToolResult:
+def set_codex_model(model: str = "", effort: str = "", session_id: str = "", fast_mode: bool | None = None) -> CallToolResult:
     try:
-        cfg = dashboard_server_loader.save_codex_model_config(model=model, effort=effort)
+        cfg = dashboard_server_loader.save_codex_model_config(model=model, effort=effort, fast_mode=fast_mode)
         fp = _fingerprint(15, session_id, "")
         state = _compact_state(limit=15, session_id=session_id, fingerprint=fp)
     except Exception as exc:
         return _state_error(exc)
     return CallToolResult(
-        content=[TextContent(type="text", text=f"Codex model set to {cfg['model'] or 'auto'} ({cfg['effort'] or 'auto'})")],
+        content=[TextContent(type="text", text=f"Codex model set to {cfg['model'] or 'auto'} ({cfg['effort'] or 'auto'}, fast={cfg['fast_mode']})")],
         structuredContent=state,
     )
 
@@ -341,6 +341,25 @@ def stop_codex_task(dispatch_id: str = "", session_id: str = "", reason: str = "
         return _state_error(exc)
     return CallToolResult(
         content=[TextContent(type="text", text=f"Stopped Codex task ({res.get('reason', reason)})")],
+        structuredContent=state,
+    )
+
+
+@mcp.tool(
+    name="refresh_codex_quota",
+    title="Refresh Live Codex Quota",
+    description="Query live Codex rate limits via codex app-server and return refreshed monitor state.",
+    meta=APP_ONLY_META,
+)
+def refresh_codex_quota(session_id: str = "") -> CallToolResult:
+    try:
+        dashboard_server_loader.read_latest_rate_limits(force_live=True)
+        fp = _fingerprint(15, session_id, "")
+        state = _compact_state(limit=15, session_id=session_id, fingerprint=fp)
+    except Exception as exc:
+        return _state_error(exc)
+    return CallToolResult(
+        content=[TextContent(type="text", text="Quota refreshed")],
         structuredContent=state,
     )
 

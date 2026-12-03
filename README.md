@@ -1,4 +1,4 @@
-# antigravity-codex-monitor自用修改版
+# antigravity × codex（antigravity-codex-monitor 自用修改版）
 
 **简体中文** · [English](./README.en.md)
 
@@ -6,10 +6,25 @@
 > **声明与原项目致谢**  
 > - **原项目名称**：`Lyl101010/antigravity-codex-monitor`  
 > - **原项目地址**：https://github.com/Lyl101010/antigravity-codex-monitor  
-> - **本仓库性质**：基于上述原项目进行的**个人自用二次修改版**（新增了 Codex 额度显示、Codex Desktop 原有项目/对话同步与增删改管理、选中对话绑定任务与默认模型联动等功能）。  
+> - **本仓库性质**：基于上述原项目进行的**个人自用二次修改版**（插件显示名现已统一为 `antigravity × codex`，新增了实时 Codex 额度刷新、会员等级推理档位适配、手动闪电加速开关、Codex Desktop 原有项目/对话同步与增删改管理、选中对话绑定任务与默认模型联动等功能）。  
 > - **免责说明**：本版本仅用于个人日常使用与朋友间交流，**不对任何 Bug、数据变动或兼容性问题负责**；如需稳定原版，请优先前往原项目 [Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor)。
 
 具体项目介绍、原理说明与原版功能文档，请移步原项目：[Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor)。
+
+## 更新说明（v1.3）
+
+### 修复的 Bug
+- **修复 Codex 额度显示「暂无记录」**：跳过新版 Codex 写入的空窗口 `limit_id: "premium"` 限流事件，避免覆盖缓存导致 5 小时与 7 天窗口额度无法显示。
+- **修复无法刷新当前实时额度的问题**：接入 `codex app-server` 的 `account/rateLimits/read` 实时查询，按时间戳保留最新额度，解决重置窗口过后仍停留在历史会话旧额度的问题。
+- **修复 HTTP 内嵌模式下切换对话与「设为当前任务对话」失效**：后端 `/api/state` 新增 `session_id` 查询参数与 `last_fingerprint` 指纹防抖（消除每 800ms DOM 重建导致的点击丢失），新增 `POST /api/action` 接口支持全部管理操作，并在前端加入即时乐观状态更新。
+- **修复 Codex 结束或额度触顶时笼统显示「执行失败」**：区分 `usage_limit_exceeded` 为琥珀色标签 **「额度已达上限」** 并展示具体重置提示；同时禁止外层非零退出码覆盖 rollout 中已干净完成的轮次。
+- **修复模型选择/档位显示异常与截断问题**：修复模型名称简写函数与打包内置函数的重名冲突，加宽档位胶囊彻底解决 `medium` 截断显示。
+
+### 新增的功能
+- **插件更名与单图标融合**：插件显示名统一升级为 **`antigravity × codex`**，并将双圆徽章与插件图标融合为单个深空星芒 + 环轨 + 绿勾统一图标。
+- **按 Codex 会员等级自动适配推理档位**：自动检测账号 `plan_type`，Plus 账号自动隐藏不可用的 `max` 档（仅显示 `low / medium / high / xhigh / ultra` 5 档），Pro / Enterprise 等高阶账号自动开放全部 6 档；同步放开 `run-codex.ps1` 的档位参数校验。
+- **1:1 复刻 GPT 原版模型/档位/闪电加速浮窗**：将闪电加速开关、模型切换与推理强度整合为底部胶囊按钮（平时显示 `GPT-6.2 Sol 中`，展开后切换为 `选择推理强度`），点击弹出原版居中浅灰卡片 + 经典蓝色**滑动选择推理强度**条（支持拖拽/点选/键盘微调与一键重置），点击居中卡片直接切换原版「选择模型 / 默认·推荐模型集」菜单；闪电加速开关**默认关闭且禁止插件自动启用**，仅在用户手动开启后向 `codex exec` 传入 `service_tier="fast"`。
+- **界面精简与美术升级**：移除左侧栏冗余模型条与右上角重复的「实时同步」/刷新按钮（支持 `?refresh_quota=1` 联动单刷新键同时刷新实时额度）；左侧派单列表统一改为单 Gemini 图标并采用紧凑模型显示；升级等宽双列带图标「新建项目 / 新建对话」按钮及右上角胶囊式深浅色切换按钮。
 
 ## 更新说明（v1.2）
 

@@ -2,7 +2,7 @@
 param(
     [string]$TargetPath='',
     [ValidateSet('read-only','write')][string]$Mode='write',
-    [ValidateSet('low','medium','high','xhigh')][string]$Effort='medium',
+    [ValidateSet('low','medium','high','xhigh','max','ultra')][string]$Effort='medium',
     [string]$Model='', [string]$Prompt='', [string]$PromptFile='',
     [string]$ResumeSessionId='', [switch]$InPlace, [string]$DispatchId='', [switch]$NewSession,
     [ValidateSet('','read-only','workspace-write','full-access',IgnoreCase=$false)][string]$Sandbox=''
@@ -47,15 +47,15 @@ if (-not $NewSession) {
         } catch {}
     }
 }
-if (-not $Model -or -not $PSBoundParameters.ContainsKey('Effort')) {
-    $cfgFile = Join-Path $codexHomeDir 'antigravity-codex-config.json'
-    if (Test-Path -LiteralPath $cfgFile) {
-        try {
-            $cfgObj = [IO.File]::ReadAllText($cfgFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
-            if (-not $Model -and $cfgObj.model) { $Model = [string]$cfgObj.model }
-            if (-not $PSBoundParameters.ContainsKey('Effort') -and $cfgObj.effort) { $Effort = [string]$cfgObj.effort }
-        } catch {}
-    }
+$fastMode = $false
+$cfgFile = Join-Path $codexHomeDir 'antigravity-codex-config.json'
+if (Test-Path -LiteralPath $cfgFile) {
+    try {
+        $cfgObj = [IO.File]::ReadAllText($cfgFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if (-not $Model -and $cfgObj.model) { $Model = [string]$cfgObj.model }
+        if (-not $PSBoundParameters.ContainsKey('Effort') -and $cfgObj.effort) { $Effort = [string]$cfgObj.effort }
+        if ($cfgObj.fast_mode -eq $true) { $fastMode = $true }
+    } catch {}
 }
 if ($PromptFile) { $Prompt = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $PromptFile).Path, [Text.Encoding]::UTF8) }
 if (-not $Prompt.Trim()) { throw 'Provide -Prompt or -PromptFile' }
@@ -112,15 +112,18 @@ if (-not $scratchTask -and (Get-Command git -ErrorAction SilentlyContinue)) {
 }
 if ($isGit) { $target = $root.Trim() }
 $config = 'model_reasoning_effort="{0}"' -f $Effort
+$fastConfig = 'service_tier="fast"'
 if ($PSVersionTable.PSVersion -lt [version]'7.3' -or $PSNativeCommandArgumentPassing -eq 'Legacy' -or
     ($PSNativeCommandArgumentPassing -eq 'Windows' -and $codex.Source -match '\.(cmd|bat|ps1)$')) {
     $config = $config.Replace('"', '\"')
+    $fastConfig = $fastConfig.Replace('"', '\"')
 }
 $arguments = @('exec')
 if (-not $ResumeSessionId) { $arguments += @('-C',$target) }
 if ($Sandbox -eq 'full-access') { $arguments += '--dangerously-bypass-approvals-and-sandbox' }
 else { $arguments += @('-s',$Sandbox) }
 $arguments += @('-c',$config)
+if ($fastMode) { $arguments += @('-c',$fastConfig) }
 if (-not $isGit) { $arguments += '--skip-git-repo-check' }
 if (-not $ResumeSessionId -and $isGit -and $Mode -eq 'write' -and -not $InPlace) { $arguments += '--worktree' }
 if ($Model) { $arguments += @('-m',$Model) }

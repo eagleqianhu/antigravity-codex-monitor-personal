@@ -1,36 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <defs>
-    <clipPath id="starClip">
-      <path d="M32 10C32 22.15 22.15 32 10 32C22.15 32 32 41.85 32 54C32 41.85 41.85 32 54 32C41.85 32 32 22.15 32 10Z"/>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <clipPath id="fusedStarClip">
+      <path d="M64 26C64 47 47 64 26 64C47 64 64 81 64 102C64 81 81 64 102 64C81 64 64 47 64 26Z"/>
     </clipPath>
-    <radialGradient id="gRed" cx="50%" cy="50%" r="55%">
+    <radialGradient id="sRed" cx="50%" cy="50%" r="55%">
       <stop offset="0%" stop-color="#EA4335"/>
       <stop offset="58%" stop-color="#EA4335" stop-opacity="0.9"/>
       <stop offset="100%" stop-color="#EA4335" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="gYellow" cx="50%" cy="50%" r="55%">
+    <radialGradient id="sYellow" cx="50%" cy="50%" r="55%">
       <stop offset="0%" stop-color="#FBBC04"/>
       <stop offset="56%" stop-color="#FBBC04" stop-opacity="0.92"/>
       <stop offset="100%" stop-color="#FBBC04" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="gGreen" cx="50%" cy="50%" r="55%">
+    <radialGradient id="sGreen" cx="50%" cy="50%" r="55%">
       <stop offset="0%" stop-color="#34A853"/>
       <stop offset="54%" stop-color="#34A853" stop-opacity="0.88"/>
       <stop offset="100%" stop-color="#34A853" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="gBlue" cx="50%" cy="50%" r="58%">
+    <radialGradient id="sBlue" cx="50%" cy="50%" r="58%">
       <stop offset="0%" stop-color="#4285F4"/>
       <stop offset="60%" stop-color="#4285F4" stop-opacity="0.95"/>
       <stop offset="100%" stop-color="#4285F4" stop-opacity="0"/>
     </radialGradient>
   </defs>
-  <rect width="64" height="64" rx="16" fill="#F4F1EA"/>
-  <rect x="1.5" y="1.5" width="61" height="61" rx="14.5" fill="none" stroke="#E5E0D5" stroke-width="2"/>
-  <g clip-path="url(#starClip)">
-    <rect width="64" height="64" fill="#4285F4"/>
-    <circle cx="14" cy="14" r="30" fill="url(#gRed)"/>
-    <circle cx="14" cy="50" r="30" fill="url(#gYellow)"/>
-    <circle cx="50" cy="50" r="29" fill="url(#gGreen)"/>
-    <circle cx="50" cy="14" r="30" fill="url(#gBlue)"/>
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bgGrad)" stroke="url(#ringGrad)" stroke-width="4"/>
+  <circle cx="64" cy="64" r="42" fill="none" stroke="rgba(148,163,184,0.28)" stroke-width="3" stroke-dasharray="16 9"/>
+  <g clip-path="url(#fusedStarClip)">
+    <rect width="128" height="128" fill="#4285F4"/>
+    <circle cx="34" cy="34" r="52" fill="url(#sRed)"/>
+    <circle cx="34" cy="94" r="52" fill="url(#sYellow)"/>
+    <circle cx="94" cy="94" r="50" fill="url(#sGreen)"/>
+    <circle cx="94" cy="34" r="52" fill="url(#sBlue)"/>
   </g>
+  <circle cx="95" cy="95" r="21" fill="#22C55E" stroke="#0F172A" stroke-width="5"/>
+  <path d="M85.5 95.5 L92 102 L105 88.5" fill="none" stroke="#FFFFFF" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

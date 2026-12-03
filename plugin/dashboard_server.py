@@ -343,18 +343,128 @@ def save_active_thread(session_id="", cwd="", title="", project=""):
 def _fmt_window_info(win):
     if not isinstance(win, dict):
         return None
-    used = float(win.get("used_percent") or 0.0)
-    resets_at = win.get("resets_at")
+    used = float(win.get("used_percent") if win.get("used_percent") is not None else (win.get("usedPercent") or 0.0))
+    resets_at = win.get("resets_at") if win.get("resets_at") is not None else win.get("resetsAt")
+    window_mins = win.get("window_minutes") if win.get("window_minutes") is not None else (win.get("windowDurationMins") or 0)
     return {
         "used_percent": round(used, 1),
         "remaining_percent": round(max(0.0, 100.0 - used), 1),
-        "window_minutes": int(win.get("window_minutes") or 0),
+        "window_minutes": int(window_mins or 0),
         "resets_at": resets_at,
         "resets_fmt": fmt_ts(resets_at) if resets_at else "-",
     }
 
 
-def read_latest_rate_limits():
+def _save_rate_limits_cache(payload):
+    try:
+        CODEX_HOME.mkdir(parents=True, exist_ok=True)
+        tmp = RATE_LIMITS_CACHE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, RATE_LIMITS_CACHE_FILE)
+    except OSError:
+        pass
+
+
+def fetch_live_rate_limits(timeout_s=10.0):
+    codex_exe = _find_codex_exe()
+    if not codex_exe:
+        return None
+    env = dict(os.environ, CODEX_INTERNAL_ORIGINATOR_OVERRIDE="Codex Desktop")
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [codex_exe, "app-server", "--stdio"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        def send(obj):
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+
+        send({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "codex_vscode", "title": "Codex Desktop", "version": "0.1.0"}},
+        })
+        deadline = time.time() + timeout_s
+        rl_raw = None
+        while time.time() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if msg.get("id") == 1:
+                send({"jsonrpc": "2.0", "method": "initialized"})
+                send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
+            elif msg.get("id") == 2:
+                res = msg.get("result") or {}
+                by_id = res.get("rateLimitsByLimitId") or {}
+                cand = by_id.get("codex") or res.get("rateLimits")
+                if not isinstance(cand, dict) or (not cand.get("primary") and not cand.get("secondary")):
+                    for v in by_id.values():
+                        if isinstance(v, dict) and (v.get("primary") or v.get("secondary")):
+                            cand = v
+                            break
+                if isinstance(cand, dict):
+                    rl_raw = cand
+                break
+        if not rl_raw:
+            return None
+        primary_info = _fmt_window_info(rl_raw.get("primary"))
+        secondary_info = _fmt_window_info(rl_raw.get("secondary"))
+        if not primary_info and not secondary_info:
+            return None
+        now_ts = time.time()
+        live = {
+            "plan_type": rl_raw.get("planType") or rl_raw.get("plan_type") or "",
+            "limit_id": rl_raw.get("limitId") or rl_raw.get("limit_id") or "codex",
+            "primary": primary_info,
+            "secondary": secondary_info,
+            "credits": rl_raw.get("credits") if isinstance(rl_raw.get("credits"), dict) else None,
+            "updated_ts": now_ts,
+            "updated_fmt": fmt_ts(now_ts),
+            "source": "live",
+        }
+        _save_rate_limits_cache(live)
+        return live
+    except Exception:
+        return None
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+
+def read_latest_rate_limits(force_live=False):
+    if force_live:
+        live = fetch_live_rate_limits()
+        if live:
+            return live
+
+    cached = None
+    cached_ts = 0.0
+    if RATE_LIMITS_CACHE_FILE.is_file():
+        try:
+            obj = json.loads(RATE_LIMITS_CACHE_FILE.read_text(encoding="utf-8-sig"))
+            if isinstance(obj, dict) and (obj.get("primary") or obj.get("secondary")):
+                cached = obj
+                cached_ts = float(obj.get("updated_ts") or 0.0)
+                if not cached_ts and obj.get("updated_fmt"):
+                    dt = parse_dt(obj.get("updated_fmt"))
+                    cached_ts = dt.timestamp() if dt else RATE_LIMITS_CACHE_FILE.stat().st_mtime
+        except Exception:
+            pass
+
     best = None
     best_ts = 0.0
     if SESSIONS_DIR.is_dir():
@@ -385,6 +495,10 @@ def read_latest_rate_limits():
                 rl = pl.get("rate_limits")
                 if not isinstance(rl, dict):
                     continue
+                primary_info = _fmt_window_info(rl.get("primary"))
+                secondary_info = _fmt_window_info(rl.get("secondary"))
+                if not primary_info and not secondary_info:
+                    continue
                 dt = parse_dt(obj.get("timestamp"))
                 ts_val = dt.timestamp() if dt else fp.stat().st_mtime
                 if ts_val >= best_ts:
@@ -392,28 +506,22 @@ def read_latest_rate_limits():
                     best = {
                         "plan_type": rl.get("plan_type") or "",
                         "limit_id": rl.get("limit_id") or "codex",
-                        "primary": _fmt_window_info(rl.get("primary")),
-                        "secondary": _fmt_window_info(rl.get("secondary")),
+                        "primary": primary_info,
+                        "secondary": secondary_info,
                         "credits": rl.get("credits") if isinstance(rl.get("credits"), dict) else None,
+                        "updated_ts": ts_val,
                         "updated_fmt": fmt_ts(obj.get("timestamp")),
+                        "source": "rollout",
                     }
                 break
+
+    if cached and cached_ts >= best_ts:
+        return cached
     if best:
-        try:
-            CODEX_HOME.mkdir(parents=True, exist_ok=True)
-            tmp = RATE_LIMITS_CACHE_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(best, ensure_ascii=False) + "\n", encoding="utf-8")
-            os.replace(tmp, RATE_LIMITS_CACHE_FILE)
-        except OSError:
-            pass
+        _save_rate_limits_cache(best)
         return best
-    if RATE_LIMITS_CACHE_FILE.is_file():
-        try:
-            cached = json.loads(RATE_LIMITS_CACHE_FILE.read_text(encoding="utf-8-sig"))
-            if isinstance(cached, dict) and (cached.get("primary") or cached.get("secondary")):
-                return cached
-        except Exception:
-            pass
+    if cached:
+        return cached
     return None
 
 
@@ -422,14 +530,25 @@ def load_codex_model_config():
         try:
             data = json.loads(CODEX_CONFIG_FILE.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
-                return {"model": str(data.get("model") or ""), "effort": str(data.get("effort") or "")}
+                return {
+                    "model": str(data.get("model") or ""),
+                    "effort": str(data.get("effort") or ""),
+                    "fast_mode": bool(data.get("fast_mode") is True),
+                }
         except Exception:
             pass
-    return {"model": "", "effort": ""}
+    return {"model": "", "effort": "", "fast_mode": False}
 
 
-def save_codex_model_config(model="", effort=""):
-    payload = {"model": (model or "").strip(), "effort": (effort or "").strip()}
+def save_codex_model_config(model="", effort="", fast_mode=None):
+    prev = load_codex_model_config()
+    # fast_mode is strictly manual-only: preserve previous state unless explicitly toggled
+    next_fast = bool(fast_mode) if isinstance(fast_mode, bool) else bool(prev.get("fast_mode") is True)
+    payload = {
+        "model": (model or "").strip(),
+        "effort": (effort or "").strip(),
+        "fast_mode": next_fast,
+    }
     CODEX_HOME.mkdir(parents=True, exist_ok=True)
     tmp = CODEX_CONFIG_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -437,7 +556,13 @@ def save_codex_model_config(model="", effort=""):
     return payload
 
 
-def load_available_models():
+def _is_pro_plan(plan_type):
+    pt = str(plan_type or "").strip().lower()
+    return pt in ("pro", "enterprise", "edu", "business")
+
+
+def load_available_models(plan_type=""):
+    is_pro = _is_pro_plan(plan_type)
     if MODELS_CACHE_FILE.is_file():
         try:
             data = json.loads(MODELS_CACHE_FILE.read_text(encoding="utf-8", errors="replace"))
@@ -447,15 +572,24 @@ def load_available_models():
                 if not slug or m.get("visibility") == "hide":
                     continue
                 efforts = [r.get("effort") for r in (m.get("supported_reasoning_levels") or []) if r.get("effort")]
-                models.append({"slug": slug, "name": m.get("display_name") or slug, "efforts": efforts or ["low", "medium", "high", "xhigh"]})
+                if not is_pro:
+                    efforts = [e for e in efforts if e != "max"]
+                supports_fast = bool(m.get("additional_speed_tiers") or m.get("service_tiers"))
+                models.append({
+                    "slug": slug,
+                    "name": m.get("display_name") or slug,
+                    "efforts": efforts or ["low", "medium", "high", "xhigh"],
+                    "supports_fast": supports_fast,
+                })
             if models:
                 return models
         except Exception:
             pass
+    fallback_efforts = ["low", "medium", "high", "xhigh", "max", "ultra"] if is_pro else ["low", "medium", "high", "xhigh", "ultra"]
     return [
-        {"slug": "gpt-6.2-astra", "name": "GPT-6.2-Astra", "efforts": ["low", "medium", "high", "xhigh"]},
-        {"slug": "gpt-6.2-sol", "name": "GPT-6.2-Sol", "efforts": ["low", "medium", "high", "xhigh"]},
-        {"slug": "gpt-6.1-sol", "name": "GPT-6.1-Sol", "efforts": ["low", "medium", "high", "xhigh"]},
+        {"slug": "gpt-6.2-astra", "name": "GPT-6.2-Astra", "efforts": fallback_efforts, "supports_fast": True},
+        {"slug": "gpt-6.2-sol", "name": "GPT-6.2-Sol", "efforts": fallback_efforts, "supports_fast": True},
+        {"slug": "gpt-6.1-sol", "name": "GPT-6.1-Sol", "efforts": fallback_efforts, "supports_fast": True},
     ]
 
 
@@ -966,10 +1100,26 @@ def parse_rollout(path_str):
                 tid = (pl.get("turn_attribution") or {}).get("turn_id") or pl.get("turn_id")
                 tr = ensure_turn(tid, ts)
                 tr["ended_at"] = ts
+                err_obj = pl.get("error")
+                if isinstance(err_obj, dict):
+                    err_code = str(err_obj.get("codex_error_info") or err_obj.get("code") or "")
+                    err_msg = str(err_obj.get("message") or "")
+                elif err_obj:
+                    err_code = ""
+                    err_msg = str(err_obj)
+                else:
+                    err_code = ""
+                    err_msg = ""
+                if err_code:
+                    tr["error_code"] = err_code
+                if err_msg:
+                    tr["error_message"] = err_msg
                 if sub == "turn_aborted" or pl.get("status") == "aborted":
                     tr["status"] = "aborted"
                 elif tr["status"] != "aborted":
-                    if pl.get("error") or pl.get("status") in ("error", "failed"):
+                    if err_code == "usage_limit_exceeded" or "usage limit" in err_msg.lower():
+                        tr["status"] = "rate_limited"
+                    elif err_obj or pl.get("status") in ("error", "failed"):
                         tr["status"] = "failed"
                     elif tr["status"] == "running":
                         tr["status"] = "completed"
@@ -1168,8 +1318,16 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
         turn["dispatcher_model"] = dispatch.get("dispatcher_model") or ""
         if dispatch_id and dispatch_id not in session["dispatch_ids"]:
             session["dispatch_ids"].append(dispatch_id)
-        if status == "failed" and turn["status"] != "aborted":
-            turn["status"] = "failed"
+        if status == "failed" and turn["status"] not in ("aborted", "rate_limited"):
+            # Do not overwrite a cleanly completed rollout turn (with final_message and no error)
+            clean_completed = (
+                turn["status"] == "completed"
+                and bool(turn.get("ended_at"))
+                and not turn.get("error_message")
+                and bool(turn.get("final_message"))
+            )
+            if not clean_completed:
+                turn["status"] = "failed"
         elif status == "aborted" and turn["status"] == "running":
             turn["status"] = "aborted"
 
@@ -1352,13 +1510,16 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
         })
     projects.sort(key=lambda x: x["order"])
 
+    rate_limits = read_latest_rate_limits()
+    plan_type = (rate_limits or {}).get("plan_type") or ""
     return {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "server_time_ms": int(time.time() * 1000),
-        "rate_limits": read_latest_rate_limits(),
+        "plan_type": plan_type,
+        "rate_limits": rate_limits,
         "active_thread": active_thread,
         "model_config": load_codex_model_config(),
-        "available_models": load_available_models(),
+        "available_models": load_available_models(plan_type=plan_type),
         "projects": projects,
         "sessions": visible,
     }
@@ -1366,7 +1527,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id=""):
 
 def compute_fingerprint(include_session_id="", include_dispatch_id=""):
     parts = []
-    for label, fpath in (("d", DISPATCH_LOG), ("a", ACTIVE_THREAD_FILE), ("c", CODEX_CONFIG_FILE), ("h", HIDDEN_THREADS_FILE), ("g", GLOBAL_STATE_FILE), ("i", SESSION_INDEX_FILE)):
+    for label, fpath in (("d", DISPATCH_LOG), ("a", ACTIVE_THREAD_FILE), ("c", CODEX_CONFIG_FILE), ("h", HIDDEN_THREADS_FILE), ("g", GLOBAL_STATE_FILE), ("i", SESSION_INDEX_FILE), ("r", RATE_LIMITS_CACHE_FILE)):
         if fpath.is_file():
             try:
                 st = fpath.stat()
@@ -1425,21 +1586,128 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
-    def do_GET(self):
-        if self.path.startswith("/api/state"):
-            body = json.dumps(build_state(), ensure_ascii=False).encode("utf-8")
-            content_type = "application/json; charset=utf-8"
-        elif self.path == "/":
-            body = (pathlib.Path(__file__).parent / "ui" / "app.html").read_bytes()
-            content_type = "text/html; charset=utf-8"
-        else:
-            self.send_error(404)
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
+    def _send_json(self, payload, status=200):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_GET(self):
+        from urllib.parse import urlparse, parse_qs
+        import hashlib
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/state":
+            qs = parse_qs(parsed.query)
+            sid = (qs.get("session_id") or [""])[0]
+            did = (qs.get("dispatch_id") or [""])[0]
+            last_fp = (qs.get("last_fingerprint") or [""])[0]
+            raw_fp = compute_fingerprint(sid, did)
+            fp = hashlib.sha256(json.dumps([25, sid, did, raw_fp]).encode("ascii")).hexdigest()
+            if last_fp and fp == last_fp:
+                self._send_json({"changed": False, "fingerprint": fp, "server_time_ms": int(time.time() * 1000)})
+                return
+            state = build_state(include_session_id=sid, include_dispatch_id=did)
+            state["fingerprint"] = fp
+            state["changed"] = True
+            self._send_json(state)
+            return
+        elif parsed.path == "/":
+            body = (pathlib.Path(__file__).parent / "ui" / "app.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        else:
+            self.send_error(404)
+            return
+
+    def do_POST(self):
+        from urllib.parse import urlparse
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/action":
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            req_data = json.loads(raw.decode("utf-8")) if raw else {}
+            tool = str(req_data.get("tool") or "").strip()
+            args = req_data.get("arguments") or {}
+            target_sid = str(args.get("session_id") or "").strip()
+
+            if tool == "select_codex_thread":
+                save_active_thread(
+                    session_id=target_sid,
+                    cwd=str(args.get("cwd") or ""),
+                    title=str(args.get("title") or ""),
+                    project=str(args.get("project") or ""),
+                )
+                model = str(args.get("model") or "")
+                effort = str(args.get("effort") or "")
+                if target_sid and model and model not in ("unknown", "config default", "codex"):
+                    save_codex_model_config(model=model, effort=effort)
+            elif tool == "set_codex_model":
+                fm_arg = args.get("fast_mode") if "fast_mode" in args else None
+                save_codex_model_config(
+                    model=str(args.get("model") or ""),
+                    effort=str(args.get("effort") or ""),
+                    fast_mode=fm_arg,
+                )
+            elif tool == "manage_codex_project":
+                act = str(args.get("action") or "").strip().lower()
+                if act == "create":
+                    create_codex_project(name=str(args.get("name") or ""), root_path=str(args.get("root_path") or ""))
+                elif act == "rename":
+                    rename_codex_project(project_id=str(args.get("project_id") or ""), new_name=str(args.get("name") or ""))
+                elif act == "delete":
+                    delete_codex_project(project_id=str(args.get("project_id") or ""))
+                elif act == "open":
+                    open_in_explorer(str(args.get("root_path") or ""))
+                else:
+                    raise ValueError(f"Unsupported project action: {act}")
+            elif tool == "manage_codex_thread":
+                act = str(args.get("action") or "").strip().lower()
+                if act == "create":
+                    target_sid = create_codex_thread(
+                        project_id=str(args.get("project_id") or ""),
+                        cwd=str(args.get("cwd") or ""),
+                        title=str(args.get("title") or ""),
+                    )
+                elif act == "rename":
+                    rename_codex_thread(session_id=target_sid, new_title=str(args.get("title") or ""))
+                elif act == "delete":
+                    delete_codex_thread(session_id=target_sid)
+                    target_sid = ""
+                elif act == "open":
+                    open_in_explorer(str(args.get("cwd") or ""))
+                else:
+                    raise ValueError(f"Unsupported thread action: {act}")
+            elif tool == "stop_codex_task":
+                res = stop_codex_dispatches(
+                    dispatch_id=str(args.get("dispatch_id") or ""),
+                    session_id=target_sid,
+                    reason=str(args.get("reason") or "停止工作"),
+                )
+                target_sid = res.get("session_id") or target_sid
+            elif tool == "refresh_codex_quota":
+                read_latest_rate_limits(force_live=True)
+            else:
+                self._send_json({"error": f"Unsupported tool: {tool}"}, status=400)
+                return
+
+            import hashlib
+            raw_fp = compute_fingerprint(target_sid, "")
+            fp = hashlib.sha256(json.dumps([25, target_sid, "", raw_fp]).encode("ascii")).hexdigest()
+            state = build_state(include_session_id=target_sid)
+            state["fingerprint"] = fp
+            state["changed"] = True
+            self._send_json(state)
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, status=500)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
