@@ -11,6 +11,22 @@
 
 具体项目介绍、原理说明与原版功能文档，请移步原项目：[Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor)。
 
+## 更新说明（v1.4）
+
+> 本版本全面吸收原版上游（`Lyl101010/antigravity-codex-monitor` v2.2.5）中针对 **Antigravity × GPT / Codex** 的 10 项核心工程与体验改进（不包含 DeepSeek Harness 内容），并完整保留全部个人版特色与 GPT 原生视觉风格。
+
+### 核心新增功能与架构升级
+- **Windows JobObject 进程树守护（`windows_job.py`）**：将 `codex app-server` 子进程纳入 `KILL_ON_JOB_CLOSE` 作业对象，彻底杜绝服务异常退出后残留孤儿进程。
+- **原生 Antigravity `schedule` 回执钩子（`hooks.json` + `followup_hook.py`）**：接入 Antigravity `PostToolUse` 钩子，派发后台 Codex 作业后自动提示并配合原生定时回执验收结果。
+- **单条派单中止与孤儿状态自动收敛（`dispatch_log.py`）**：每轮运行中对话支持独立 **「中止本单」**，并在状态轮询时自动检测已退出 PID，将卡死的 `running` 记录收敛为最终状态。
+- **多版本 Codex Rollout 兼容解析层（`rollout_compat.py`）**：统一适配新旧多版 Codex CLI 的 `response_item`、`exec_command`、`custom_tool_call`、`patch_apply` 与错误/限流事件。
+- **吸顶暖色 Spark 动态进度条**：任务运行期间在对话区顶部吸顶展示动态进度估计（融合耗时、命令数与改动文件数），完成后自动切换为绿色 100% 完成提示。
+- **零依赖代码/命令/Diff 语法高亮 + 按需「查看完整」**：为 Markdown 代码块、终端命令预览、命令输出及文件 Diff 提供语法高亮（`ui-src/highlighting.ts`）；超长输出默认截断保护性能，点击 **「查看完整输出 / 查看完整 Diff」** 通过 `get_full_turn` 按需拉取全文。
+- **面板内一键检查与安全更新（`updates.py`）**：顶部新增紧凑「更新」胶囊按钮，自动检测本仓库（`eagleqianhu/antigravity-codex-monitor-personal`）新版本并支持运行中任务保护下的一键下载安装。
+- **Codex 模型策略锁与环境变量覆盖**：在原版模型菜单右上角新增策略切换按钮（`允许按单指定` ↔ `强制继承面板`），支持锁定 `run-codex.ps1` 强制继承面板模型与推理强度；同时新增 `ANTIGRAVITY_MONITOR_CODEX_PATH` 与 `ANTIGRAVITY_MONITOR_WRITE_SANDBOX` 环境变量支持。
+- **Windows 路径规范化**：统一清洗 `\\?\C:\`、`\\?\UNC\` 及 DOS `~` 短路径，避免同名项目在侧边栏被拆分为多个重复分组。
+- **恢复 TypeScript 前端标准构建管线**：重构 `ui-src/app.ts` + `ui-src/highlighting.ts` + `ui-src/build.mjs`（`esbuild` 一键编译为单文件 `plugin/ui/app.html`），告别直接修补压缩产物。
+
 ## 更新说明（v1.3）
 
 ### 修复的 Bug

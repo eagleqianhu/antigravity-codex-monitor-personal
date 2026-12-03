@@ -5,12 +5,19 @@ import pathlib
 import re
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import uuid
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import dispatch_log
+import rollout_compat
+import updates as monitor_updates
+
+_LAST_ORPHAN_CHECK = 0.0
 
 
 CODEX_HOME = pathlib.Path(os.path.abspath(os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")))
@@ -35,7 +42,17 @@ def clean_path(p):
     if not p:
         return ""
     s = str(p)
-    if s.startswith("\\\\?\\"):
+    if os.name == "nt":
+        if s[:8].upper() == "\\\\?\\UNC\\":
+            s = "\\\\" + s[8:]
+        elif s.startswith("\\\\?\\"):
+            s = s[4:]
+        if "~" in s and os.path.isabs(s) and os.path.exists(s):
+            try:
+                s = os.path.realpath(s)
+            except OSError:
+                pass
+    elif s.startswith("\\\\?\\"):
         s = s[4:]
     return s
 
@@ -365,22 +382,36 @@ def _save_rate_limits_cache(payload):
         pass
 
 
+def _spawn_codex_app_server(codex_exe):
+    env = dict(os.environ, CODEX_INTERNAL_ORIGINATOR_OVERRIDE="Codex Desktop")
+    cmd = [codex_exe, "app-server", "--stdio"]
+    if os.name == "nt":
+        wj = pathlib.Path(__file__).with_name("windows_job.py")
+        if wj.is_file():
+            py_exe = getattr(sys, "_base_executable", None) or sys.executable
+            cmd = [py_exe, "-I", str(wj), *cmd]
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        **kwargs,
+    )
+
+
 def fetch_live_rate_limits(timeout_s=10.0):
     codex_exe = _find_codex_exe()
     if not codex_exe:
         return None
-    env = dict(os.environ, CODEX_INTERNAL_ORIGINATOR_OVERRIDE="Codex Desktop")
     proc = None
     try:
-        proc = subprocess.Popen(
-            [codex_exe, "app-server", "--stdio"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            env=env,
-        )
+        proc = _spawn_codex_app_server(codex_exe)
         def send(obj):
             proc.stdin.write(json.dumps(obj) + "\n")
             proc.stdin.flush()
@@ -526,28 +557,36 @@ def read_latest_rate_limits(force_live=False):
 
 
 def load_codex_model_config():
+    env_policy = str(os.environ.get("ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY") or "").strip().lower()
     if CODEX_CONFIG_FILE.is_file():
         try:
             data = json.loads(CODEX_CONFIG_FILE.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
+                pol = env_policy if env_policy in ("allow_override", "inherit_only") else str(data.get("model_policy") or "allow_override")
+                if pol not in ("allow_override", "inherit_only"):
+                    pol = "allow_override"
                 return {
                     "model": str(data.get("model") or ""),
                     "effort": str(data.get("effort") or ""),
                     "fast_mode": bool(data.get("fast_mode") is True),
+                    "model_policy": pol,
                 }
         except Exception:
             pass
-    return {"model": "", "effort": "", "fast_mode": False}
+    pol = env_policy if env_policy in ("allow_override", "inherit_only") else "allow_override"
+    return {"model": "", "effort": "", "fast_mode": False, "model_policy": pol}
 
 
-def save_codex_model_config(model="", effort="", fast_mode=None):
+def save_codex_model_config(model="", effort="", fast_mode=None, model_policy=None):
     prev = load_codex_model_config()
     # fast_mode is strictly manual-only: preserve previous state unless explicitly toggled
     next_fast = bool(fast_mode) if isinstance(fast_mode, bool) else bool(prev.get("fast_mode") is True)
+    next_pol = str(model_policy) if model_policy in ("allow_override", "inherit_only") else str(prev.get("model_policy") or "allow_override")
     payload = {
         "model": (model or "").strip(),
         "effort": (effort or "").strip(),
         "fast_mode": next_fast,
+        "model_policy": next_pol,
     }
     CODEX_HOME.mkdir(parents=True, exist_ok=True)
     tmp = CODEX_CONFIG_FILE.with_suffix(".tmp")
@@ -698,6 +737,9 @@ def rename_codex_thread(session_id, new_title):
 
 
 def _find_codex_exe():
+    env_exe = clean_path(os.environ.get("ANTIGRAVITY_MONITOR_CODEX_PATH") or "").strip().strip('"').strip("'")
+    if env_exe and pathlib.Path(env_exe).is_file():
+        return env_exe
     try:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-Command", "(Get-AppxPackage OpenAI.Codex | Select-Object -First 1).InstallLocation"],
@@ -777,12 +819,7 @@ def create_codex_thread(project_id="", cwd="", title="新对话"):
     if not codex_exe:
         raise RuntimeError("Codex CLI executable not found")
 
-    env = dict(os.environ, CODEX_INTERNAL_ORIGINATOR_OVERRIDE="Codex Desktop")
-    proc = subprocess.Popen(
-        [codex_exe, "app-server", "--stdio"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", env=env,
-    )
+    proc = _spawn_codex_app_server(codex_exe)
     sid = ""
     try:
         def send(obj):
@@ -941,7 +978,7 @@ def format_cmd(item):
     return str(cmd or "")
 
 
-def parse_rollout(path_str):
+def parse_rollout(path_str, full=False):
     p = pathlib.Path(path_str)
     if not p.is_file():
         return []
@@ -951,6 +988,7 @@ def parse_rollout(path_str):
     last_model = ""
     last_effort = ""
     last_cwd = ""
+    shell_calls = {}
 
     def ensure_turn(turn_id, ts):
         nonlocal current
@@ -998,8 +1036,16 @@ def parse_rollout(path_str):
             tr["effort"] = last_effort
             tr["cwd"] = last_cwd
 
-        elif t == "event_msg":
-            sub = pl.get("type")
+        else:
+            sub = pl.get("type") if t == "event_msg" else None
+            if t != "event_msg" or sub not in ("task_started", "thread_settings_applied", "item_completed", "token_count", "task_complete", "turn_aborted"):
+                compat = rollout_compat.legacy_item(t, pl, shell_calls, summary_only=False)
+                if compat and compat.get("type") == "item_completed":
+                    t = "event_msg"
+                    pl = compat
+                    sub = "item_completed"
+                else:
+                    continue
             if sub == "task_started":
                 tid = (pl.get("turn_attribution") or {}).get("turn_id") or pl.get("turn_id")
                 tr = ensure_turn(tid, ts)
@@ -1037,8 +1083,10 @@ def parse_rollout(path_str):
                     if isinstance(dur_obj, dict) and "secs" in dur_obj:
                         dur_s = round(dur_obj.get("secs", 0) + dur_obj.get("nanos", 0) / 1e9, 2)
                     out = str(item.get("aggregated_output") or "")
-                    if len(out) > 4000:
+                    out_trunc = False
+                    if not full and len(out) > 4000:
                         out = out[:4000] + "\n... (truncated)"
+                        out_trunc = True
                     tr["cmd_count"] += 1
                     tr["events"].append({
                         "kind": "command",
@@ -1047,6 +1095,7 @@ def parse_rollout(path_str):
                         "exit_code": item.get("exit_code"),
                         "duration_s": dur_s,
                         "output": out,
+                        "truncated": out_trunc,
                     })
                 elif itype == "FileChange":
                     changes = item.get("changes") or {}
@@ -1055,17 +1104,21 @@ def parse_rollout(path_str):
                         cpath = clean_path(fpath)
                         kind = meta.get("type", "edit") if isinstance(meta, dict) else "edit"
                         diff = ""
+                        diff_trunc = False
                         if isinstance(meta, dict):
                             if meta.get("unified_diff"):
                                 diff = str(meta["unified_diff"])
                             elif meta.get("content"):
                                 raw_lines = str(meta["content"]).splitlines()
-                                diff = "\n".join("+" + ln for ln in raw_lines[:180])
-                                if len(raw_lines) > 180:
-                                    diff += f"\n... (+{len(raw_lines) - 180} more lines)"
-                        if len(diff) > 10000:
+                                if not full and len(raw_lines) > 180:
+                                    diff = "\n".join("+" + ln for ln in raw_lines[:180]) + f"\n... (+{len(raw_lines) - 180} more lines)"
+                                    diff_trunc = True
+                                else:
+                                    diff = "\n".join("+" + ln for ln in raw_lines)
+                        if not full and len(diff) > 10000:
                             diff = diff[:10000] + "\n... (truncated)"
-                        f_entry = {"path": cpath, "kind": kind, "diff": diff}
+                            diff_trunc = True
+                        f_entry = {"path": cpath, "kind": kind, "diff": diff, "truncated": diff_trunc}
                         file_items.append(f_entry)
                         existing = next((x for x in tr["files"] if path_key(x["path"]) == path_key(cpath)), None)
                         if existing is None:
@@ -1197,7 +1250,40 @@ def _resolve_project_meta(sid, cwd, desktop_meta, is_desktop=False):
     }
 
 
+def get_full_turn(session_id, turn_id):
+    sid = str(session_id or "").strip()
+    tid = str(turn_id or "").strip()
+    if not sid:
+        raise ValueError("session_id is required")
+    rollout_path = ""
+    for th in collect_exec_threads(limit=0, include_session_ids={sid}, scan_sessions=False):
+        if th.get("session_id") == sid and th.get("rollout_path"):
+            rollout_path = th["rollout_path"]
+            break
+    if not rollout_path:
+        for dt in collect_desktop_threads(limit=0, include_session_ids={sid}):
+            if dt.get("session_id") == sid and dt.get("rollout_path"):
+                rollout_path = dt["rollout_path"]
+                break
+    if not rollout_path and SESSIONS_DIR.is_dir():
+        for fp in SESSIONS_DIR.glob(f"*/*/*{sid}*.jsonl"):
+            rollout_path = str(fp)
+            break
+    if not rollout_path:
+        raise ValueError("未找到该会话的本地日志文件")
+    turns = parse_rollout(rollout_path, full=True)
+    target = next((t for t in turns if t.get("turn_id") == tid), None) or (turns[-1] if turns else None)
+    if not target:
+        raise ValueError("未找到对应轮次的完整记录")
+    return {"session_id": sid, "turn": target}
+
+
 def build_state(limit=25, include_session_id="", include_dispatch_id=""):
+    global _LAST_ORPHAN_CHECK
+    now_t = time.time()
+    if now_t - _LAST_ORPHAN_CHECK > 15.0:
+        _LAST_ORPHAN_CHECK = now_t
+        dispatch_log.reconcile_orphans(_is_pid_alive)
     hidden_ids = load_hidden_threads()
     dispatches = [
         d for d in load_dispatches()
@@ -1652,10 +1738,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     save_codex_model_config(model=model, effort=effort)
             elif tool == "set_codex_model":
                 fm_arg = args.get("fast_mode") if "fast_mode" in args else None
+                pol_arg = args.get("model_policy") if "model_policy" in args else None
                 save_codex_model_config(
                     model=str(args.get("model") or ""),
                     effort=str(args.get("effort") or ""),
                     fast_mode=fm_arg,
+                    model_policy=pol_arg,
                 )
             elif tool == "manage_codex_project":
                 act = str(args.get("action") or "").strip().lower()
@@ -1695,6 +1783,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 target_sid = res.get("session_id") or target_sid
             elif tool == "refresh_codex_quota":
                 read_latest_rate_limits(force_live=True)
+            elif tool == "get_full_turn":
+                self._send_json(get_full_turn(args.get("session_id"), args.get("turn_id")))
+                return
+            elif tool == "check_update":
+                self._send_json(monitor_updates.check_for_update(pathlib.Path(__file__).parent, force=bool(args.get("force"))))
+                return
+            elif tool == "install_update":
+                self._send_json(monitor_updates.install_update(pathlib.Path(__file__).parent, zip_url=str(args.get("zip_url") or "")))
+                return
             else:
                 self._send_json({"error": f"Unsupported tool: {tool}"}, status=400)
                 return

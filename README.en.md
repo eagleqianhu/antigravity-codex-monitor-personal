@@ -10,6 +10,22 @@
 
 For detailed project introduction, architecture, and documentation, please refer to the original project: [Lyl101010/antigravity-codex-monitor](https://github.com/Lyl101010/antigravity-codex-monitor).
 
+## Changelog (v1.4)
+
+> Integrates all 10 **Antigravity × GPT / Codex** engineering and UX improvements from upstream (`Lyl101010/antigravity-codex-monitor` v2.2.5, excluding DeepSeek Harness) while preserving 100% of the personal-edition features and native GPT-style UI.
+
+### New Features & Architecture Upgrades
+- **Windows JobObject Process-Tree Guardian (`windows_job.py`)**: Assigns `codex app-server` child processes to a `KILL_ON_JOB_CLOSE` JobObject to eliminate orphan processes on exit.
+- **Native Antigravity `schedule` Follow-up Hook (`hooks.json` + `followup_hook.py`)**: Integrates with Antigravity `PostToolUse` hooks to coordinate background Codex dispatch completion checks.
+- **Per-Dispatch Stop & Orphan Reconciliation (`dispatch_log.py`)**: Adds a per-turn **"Stop This Dispatch"** (`中止本单`) button for running turns and automatically reconciles stale `running` entries whose PIDs have exited.
+- **Multi-Version Codex Rollout Compatibility Layer (`rollout_compat.py`)**: Normalizes `response_item`, `exec_command`, `custom_tool_call`, `patch_apply`, and rate-limit/error payloads across Codex CLI versions.
+- **Sticky Warm Spark Progress Bar**: Dynamically estimates execution progress (elapsed time, commands, modified files) in a sticky header bar and smoothly transitions to 100% green on completion.
+- **Zero-Dependency Syntax Highlighting + On-Demand "View Full" (`get_full_turn`)**: Highlights Markdown code blocks, command previews, terminal outputs, and file diffs (`ui-src/highlighting.ts`), with on-demand full-turn fetching for truncated outputs/diffs.
+- **In-Panel One-Click GitHub Update Check & Safe Install (`updates.py`)**: Checks `eagleqianhu/antigravity-codex-monitor-personal` for new releases/tags with running-task safeguards before installing.
+- **Codex Model Policy Lock & Environment Overrides**: Adds an `allow_override` ↔ `inherit_only` policy toggle directly inside the native model picker (enforced by `run-codex.ps1`), plus `ANTIGRAVITY_MONITOR_CODEX_PATH` and `ANTIGRAVITY_MONITOR_WRITE_SANDBOX` overrides.
+- **Windows Path Normalization**: Normalizes `\\?\C:\`, `\\?\UNC\`, and DOS `~` short paths to prevent duplicate project groups in the sidebar.
+- **Restored TypeScript Frontend Build Pipeline**: Rebuilt `ui-src/app.ts` + `ui-src/highlighting.ts` + `ui-src/build.mjs` (`esbuild` → single-file `plugin/ui/app.html`) for clean, maintainable builds.
+
 ## Changelog (v1.3)
 
 ### Bug Fixes

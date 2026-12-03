@@ -248,15 +248,15 @@ def select_codex_thread(session_id: str = "", cwd: str = "", title: str = "", pr
     description="Set default model and reasoning effort used when Antigravity dispatches to Codex (overridden if user explicitly specifies a model in their command).",
     meta=APP_ONLY_META,
 )
-def set_codex_model(model: str = "", effort: str = "", session_id: str = "", fast_mode: bool | None = None) -> CallToolResult:
+def set_codex_model(model: str = "", effort: str = "", session_id: str = "", fast_mode: bool | None = None, model_policy: str | None = None) -> CallToolResult:
     try:
-        cfg = dashboard_server_loader.save_codex_model_config(model=model, effort=effort, fast_mode=fast_mode)
+        cfg = dashboard_server_loader.save_codex_model_config(model=model, effort=effort, fast_mode=fast_mode, model_policy=model_policy)
         fp = _fingerprint(15, session_id, "")
         state = _compact_state(limit=15, session_id=session_id, fingerprint=fp)
     except Exception as exc:
         return _state_error(exc)
     return CallToolResult(
-        content=[TextContent(type="text", text=f"Codex model set to {cfg['model'] or 'auto'} ({cfg['effort'] or 'auto'}, fast={cfg['fast_mode']})")],
+        content=[TextContent(type="text", text=f"Codex model set to {cfg['model'] or 'auto'} ({cfg['effort'] or 'auto'}, fast={cfg['fast_mode']}, policy={cfg['model_policy']})")],
         structuredContent=state,
     )
 
@@ -362,6 +362,48 @@ def refresh_codex_quota(session_id: str = "") -> CallToolResult:
         content=[TextContent(type="text", text="Quota refreshed")],
         structuredContent=state,
     )
+
+
+@mcp.tool(
+    name="get_full_turn",
+    title="Get Full Turn Details",
+    description="Return untruncated command outputs and diffs for a specific session turn.",
+    meta=APP_ONLY_META,
+)
+def get_full_turn(session_id: str, turn_id: str = "") -> CallToolResult:
+    try:
+        data = dashboard_server_loader.get_full_turn(session_id=session_id, turn_id=turn_id)
+    except Exception as exc:
+        return _state_error(exc)
+    return CallToolResult(content=[TextContent(type="text", text="OK")], structuredContent=data)
+
+
+@mcp.tool(
+    name="check_update",
+    title="Check Monitor Update",
+    description="Check GitHub for a newer release of antigravity-codex-monitor-personal.",
+    meta=APP_ONLY_META,
+)
+def check_update(force: bool = False) -> CallToolResult:
+    try:
+        data = dashboard_server_loader.monitor_updates.check_for_update(PLUGIN_ROOT, force=force)
+    except Exception as exc:
+        return _state_error(exc)
+    return CallToolResult(content=[TextContent(type="text", text="OK")], structuredContent=data)
+
+
+@mcp.tool(
+    name="install_update",
+    title="Install Monitor Update",
+    description="Download and safely install the latest release while preserving mcp_config.json.",
+    meta=APP_ONLY_META,
+)
+def install_update(zip_url: str = "") -> CallToolResult:
+    try:
+        data = dashboard_server_loader.monitor_updates.install_update(PLUGIN_ROOT, zip_url=zip_url)
+    except Exception as exc:
+        return _state_error(exc)
+    return CallToolResult(content=[TextContent(type="text", text=data.get("message", "Updated"))], structuredContent=data)
 
 
 @mcp.resource(

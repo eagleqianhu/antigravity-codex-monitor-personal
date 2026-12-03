@@ -8,7 +8,14 @@ param(
     [ValidateSet('','read-only','workspace-write','full-access',IgnoreCase=$false)][string]$Sandbox=''
 )
 $ErrorActionPreference = 'Stop'
-if (-not $Sandbox) { $Sandbox = if ($Mode -eq 'write') { 'workspace-write' } else { 'read-only' } }
+if (-not $Sandbox) {
+    $envWriteSandbox = $env:ANTIGRAVITY_MONITOR_WRITE_SANDBOX
+    if ($Mode -eq 'write' -and $envWriteSandbox -in @('workspace-write','full-access')) {
+        $Sandbox = $envWriteSandbox
+    } else {
+        $Sandbox = if ($Mode -eq 'write') { 'workspace-write' } else { 'read-only' }
+    }
+}
 if ($Mode -eq 'read-only' -and $Sandbox -ne 'read-only') { throw 'Read-only mode requires the read-only sandbox' }
 if ($PSBoundParameters.ContainsKey('DispatchId')) {
     if (-not $DispatchId -or $DispatchId -match '[\s\p{Cc}]' -or
@@ -18,7 +25,11 @@ if ($PSBoundParameters.ContainsKey('DispatchId')) {
 } else { $DispatchId = [guid]::NewGuid().ToString() }
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Text.UTF8Encoding]::new($false)
-$codex = Get-Command codex -ErrorAction SilentlyContinue
+$codex = $null
+if ($env:ANTIGRAVITY_MONITOR_CODEX_PATH -and (Test-Path -LiteralPath $env:ANTIGRAVITY_MONITOR_CODEX_PATH)) {
+    $codex = Get-Command $env:ANTIGRAVITY_MONITOR_CODEX_PATH -ErrorAction SilentlyContinue
+}
+if (-not $codex) { $codex = Get-Command codex -ErrorAction SilentlyContinue }
 if (-not $codex) {
     $appx = Get-AppxPackage OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1
     $candidates = @((Join-Path $env:APPDATA 'npm/codex.cmd'), (Join-Path $env:LOCALAPPDATA 'Programs/OpenAI/Codex/bin/codex.exe'), (Join-Path $env:USERPROFILE '.local/bin/codex.exe'))
@@ -48,14 +59,22 @@ if (-not $NewSession) {
     }
 }
 $fastMode = $false
+$modelPolicy = if ($env:ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY) { $env:ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY.Trim().ToLowerInvariant() } else { '' }
 $cfgFile = Join-Path $codexHomeDir 'antigravity-codex-config.json'
 if (Test-Path -LiteralPath $cfgFile) {
     try {
         $cfgObj = [IO.File]::ReadAllText($cfgFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
-        if (-not $Model -and $cfgObj.model) { $Model = [string]$cfgObj.model }
+        if (-not $modelPolicy -and $cfgObj.model_policy) { $modelPolicy = [string]$cfgObj.model_policy }
+        if ($modelPolicy -eq 'inherit_only') {
+            $Model = if ($env:ANTIGRAVITY_MONITOR_CODEX_MODEL) { $env:ANTIGRAVITY_MONITOR_CODEX_MODEL } else { '' }
+        } else {
+            if (-not $Model -and $cfgObj.model) { $Model = [string]$cfgObj.model }
+        }
         if (-not $PSBoundParameters.ContainsKey('Effort') -and $cfgObj.effort) { $Effort = [string]$cfgObj.effort }
         if ($cfgObj.fast_mode -eq $true) { $fastMode = $true }
     } catch {}
+} elseif ($modelPolicy -eq 'inherit_only') {
+    $Model = if ($env:ANTIGRAVITY_MONITOR_CODEX_MODEL) { $env:ANTIGRAVITY_MONITOR_CODEX_MODEL } else { '' }
 }
 if ($PromptFile) { $Prompt = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $PromptFile).Path, [Text.Encoding]::UTF8) }
 if (-not $Prompt.Trim()) { throw 'Provide -Prompt or -PromptFile' }

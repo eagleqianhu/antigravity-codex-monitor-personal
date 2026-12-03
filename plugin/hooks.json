@@ -1,0 +1,28 @@
+{
+  "monitor-followup": {
+    "PostToolUse": [
+      {
+        "matcher": "^schedule$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./followup_hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./followup_hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

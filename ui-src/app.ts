@@ -1,1445 +1,1688 @@
+import { App, applyDocumentTheme } from '@modelcontextprotocol/ext-apps';
 import {
-  App,
-  applyDocumentTheme,
-} from '@modelcontextprotocol/ext-apps';
+  escHtml,
+  highlightCode,
+  highlightCommand,
+  renderCommandOutput,
+  renderHighlightedDiff,
+} from './highlighting';
 
-type FileSummary = { path: string; kind: string };
-type DiffChange = { path: string; kind: string; diff: string };
-type TurnEvent =
-  | { kind: 'commentary'; ts: string; text: string }
-  | { kind: 'command'; ts: string; cmd: string; exit_code: number | null; duration_s: number | null; output: string }
-  | { kind: 'file_change'; ts: string; changes: DiffChange[] };
-type TokenStats = { input: number; cached: number; output: number; reasoning: number; total: number };
-type Turn = {
-  turn_id: string;
-  dispatch_id?: string;
-  started_ms: number | null;
-  started_fmt: string;
-  ended_fmt: string;
-  duration_s: number | null;
-  status: string;
-  model: string;
-  dispatcher_model?: string;
-  effort: string;
-  cwd: string;
-  prompt: string;
-  final_message: string;
-  events: TurnEvent[];
-  files: FileSummary[];
-  cmd_count: number;
-  tokens: TokenStats | null;
-};
-type Session = {
-  session_id: string;
-  dispatch_ids?: string[];
-  direction?: 'ag_to_codex' | 'codex_local';
-  source?: string;
-  title?: string;
-  cwd: string;
-  project: string;
-  project_id?: string;
-  project_order?: number;
-  thread_order?: number;
-  pinned?: boolean;
-  model: string;
-  dispatcher_model?: string;
-  effort: string;
-  updated_fmt: string;
-  updated_ms: number | null;
-  tokens_used: number;
-  status: string;
-  turns: Turn[];
-};
-type RateLimitWindow = {
+interface RateWindow {
   used_percent: number;
   remaining_percent: number;
   window_minutes: number;
-  resets_at?: number | null;
+  resets_at: number;
   resets_fmt?: string;
-};
-type RateLimits = {
+}
+
+interface RateLimits {
   plan_type?: string;
-  limit_id?: string;
-  primary?: RateLimitWindow | null;
-  secondary?: RateLimitWindow | null;
-  updated_fmt?: string;
-};
-type ActiveThread = {
+  primary?: RateWindow | null;
+  secondary?: RateWindow | null;
+}
+
+interface ModelConfig {
+  model: string;
+  effort: string;
+  fast_mode: boolean;
+  model_policy: 'allow_override' | 'inherit_only';
+}
+
+interface AvailableModel {
+  slug: string;
+  name?: string;
+  efforts?: string[];
+  supports_fast?: boolean;
+}
+
+interface FileChange {
+  path: string;
+  kind?: string;
+  change_kind?: string;
+  diff?: string;
+  truncated?: boolean;
+}
+
+interface TraceEvent {
+  kind: 'commentary' | 'command' | 'file_change' | 'notice' | string;
+  ts?: string;
+  text?: string;
+  cmd?: string;
+  command?: string;
+  output?: string;
+  exit_code?: number | null;
+  duration_s?: number | null;
+  status?: string;
+  changes?: FileChange[];
+  path?: string;
+  diff?: string;
+  change_kind?: string;
+  truncated?: boolean;
+}
+
+interface Turn {
+  turn_id: string;
+  dispatch_id?: string;
+  prompt: string;
+  final_message?: string;
+  status: string;
+  started_at?: string;
+  ended_at?: string;
+  started_ms?: number;
+  started_fmt?: string;
+  ended_fmt?: string;
+  duration_s?: number | null;
+  model?: string;
+  effort?: string;
+  cmd_count?: number;
+  files?: Array<{ path: string; kind?: string }>;
+  events?: TraceEvent[];
+  tokens?: { total?: number; cached_pct?: number; input?: number; output?: number } | null;
+  error_code?: string;
+  error_message?: string;
+  is_summary?: boolean;
+}
+
+interface SessionItem {
   session_id: string;
+  dispatch_ids?: string[];
+  direction?: string;
+  cwd?: string;
+  project?: string;
+  project_id?: string;
+  project_order?: number;
+  model?: string;
+  effort?: string;
+  updated_fmt?: string;
+  updated_ms?: number;
+  tokens_used?: number;
+  status: string;
+  turns?: Turn[];
+  source?: string;
+  title?: string;
+}
+
+interface ProjectMeta {
+  project_id: string;
+  name: string;
+  cwd: string;
+  order: number;
+}
+
+interface ActiveThread {
+  session_id?: string;
   cwd?: string;
   title?: string;
   project?: string;
   selected_at?: string;
-};
-type ModelOption = { slug: string; name: string; efforts: string[] };
-type ModelConfig = { model: string; effort: string };
-type ProjectMeta = { project_id: string; name: string; cwd: string; order: number };
-type DashboardState = {
+}
+
+interface MonitorState {
   generated_at?: string;
   server_time_ms?: number;
   fingerprint?: string;
-  focus_session_id?: string;
-  focus_dispatch_id?: string;
-  opened_at_ms?: number;
   changed?: boolean;
+  plan_type?: string;
   rate_limits?: RateLimits | null;
   active_thread?: ActiveThread | null;
-  model_config?: ModelConfig | null;
-  available_models?: ModelOption[];
+  model_config?: ModelConfig;
+  available_models?: AvailableModel[];
   projects?: ProjectMeta[];
-  sessions?: Session[];
-};
+  sessions?: SessionItem[];
+}
 
+interface UpdateCheckResult {
+  ok?: boolean;
+  current_version?: string;
+  latest_version?: string;
+  has_update?: boolean;
+  release_url?: string;
+  release_name?: string;
+  notes?: string;
+  zip_url?: string;
+  error?: string;
+}
+
+// IMPORTANT: conversation-issues/server.mjs patches "window.parent===window" -> "true"
 const isWebMode = window.parent === window;
+const isEmbedded = location.port === '18424' || window.self !== window.top;
+const app = new App({ name: 'antigravity-codex-monitor', version: '1.4.0' });
 
-const app = isWebMode ? null : new App({ name: 'Codex Monitor', version: '2.0.0' }, {});
-
-let state: DashboardState =
-  (window as unknown as { __INITIAL_STATE__?: DashboardState }).__INITIAL_STATE__ || { sessions: [] };
-let selectedSid: string | null = null;
+// State
+let currentState: MonitorState = {};
+let lastFingerprint = '';
+let selectedSessionId = '';
 let autoFollow = true;
 let searchQuery = '';
-let lastFingerprint = '';
-let stateEpoch = 0;
-let pollInFlight: number | null = null;
-let pinnedTarget: { sessionId?: string; dispatchId?: string } | null = null;
-let pinResolved = false;
-let runningAtPinRelease: Set<string> | null = null;
-let expandedKeys = new Set<string>();
-let userToggledTraces = new Map<string, boolean>();
-let userToggledGroups = new Map<string, boolean>();
-let lastSessionTurnKey = '';
-let lastRunningJumpKey = '';
-let userPinnedTheme: string | null = null;
-let lastRateLimits: RateLimits | null = null;
+let pollTimer: number | null = null;
+let progressTimer: number | null = null;
+let pollInFlight = false;
+let lastRenderedSessionKey = '';
+let lastRunningTurnKey = '';
+let doneBannerUntil = 0;
+let doneBannerLabel = '';
+let updateInfo: UpdateCheckResult | null = null;
 
-const MOON_SVG = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z"/></svg>';
-const SUN_SVG = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="3.4"/><path d="M10 2.5v1.8M10 15.7v1.8M2.5 10h1.8M15.7 10h1.8M4.7 4.7l1.3 1.3M14 14l1.3 1.3M15.3 4.7L14 6M6 14l-1.3 1.3"/></svg>';
+// Full turn cache for "查看完整"
+const fullTurnsCache = new Map<string, Turn>();
+// Persisted open state of project groups & detail drawers
+const openProjects = new Set<string>();
+const openDrawers = new Set<string>();
+// Model dock UI state
+let dockOpen = false;
+let dockShowModels = false;
+let draftModel = '';
+let draftEffort = 'medium';
+let draftFast = false;
+let draftPolicy: 'allow_override' | 'inherit_only' = 'allow_override';
+let isSliderDragging = false;
+let modalResolve: ((val: Record<string, string> | null) => void) | null = null;
 
-const GEMINI_SVG = `<svg class="avatar-svg" viewBox="0 0 24 24" aria-hidden="true">
-  <g clip-path="url(#gemStarClip)">
-    <rect width="24" height="24" fill="#4285F4"/>
-    <circle cx="4" cy="4" r="14" fill="url(#gemRed)"/>
-    <circle cx="4" cy="20" r="14" fill="url(#gemYellow)"/>
-    <circle cx="20" cy="20" r="13.5" fill="url(#gemGreen)"/>
-    <circle cx="20" cy="4" r="14" fill="url(#gemBlue)"/>
-  </g>
-</svg>`;
+// DOM refs
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T | null;
+const quotaBar = $('quota-bar');
+const sideSearch = $<HTMLInputElement>('side-search');
+const sideList = $('side-list');
+const threadMeta = $('thread-meta');
+const followBtn = $<HTMLButtonElement>('follow-btn');
+const updateBtn = $<HTMLButtonElement>('update-btn');
+const updateBtnText = $('update-btn-text');
+const themeBtn = $<HTMLButtonElement>('theme-btn');
+const sessSelect = $<HTMLSelectElement>('sess-select');
+const chatScroll = $('chat-scroll');
+const stickyProgress = $('sticky-progress');
+const chatFeed = $('chat-feed');
+const newProjBtn = $<HTMLButtonElement>('new-proj-btn');
+const newThreadBtn = $<HTMLButtonElement>('new-thread-btn');
 
-const OPENAI_SVG = `<svg class="avatar-svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z"/></svg>`;
+// Model dock refs
+const modelDock = $('codex-model-dock');
+const modelDockPill = $<HTMLButtonElement>('model-dock-pill');
+const dockPillModel = $('dock-pill-model');
+const dockPillEffort = $('dock-pill-effort');
+const fastModeBtn = $<HTMLButtonElement>('fast-mode-btn');
+const fastTipTitle = $('fast-tip-title');
+const modelSwitchBtn = $<HTMLButtonElement>('model-switch-btn');
+const effortBigLabel = $('effort-big-label');
+const popModelName = $('pop-model-name');
+const effortResetBtn = $<HTMLButtonElement>('effort-reset-btn');
+const effortSlider = $('effort-slider');
+const effortSliderFill = $('effort-slider-fill');
+const effortSliderDots = $('effort-slider-dots');
+const effortSliderThumb = $('effort-slider-thumb');
+const modelPicker = $('model-picker');
+const mpPolicyBtn = $<HTMLButtonElement>('mp-policy-btn');
 
-const MINI_GEMINI_SVG = `<svg class="mini-icon" viewBox="0 0 24 24" aria-hidden="true"><g clip-path="url(#gemStarClip)"><rect width="24" height="24" fill="#4285F4"/><circle cx="4" cy="4" r="14" fill="url(#gemRed)"/><circle cx="4" cy="20" r="14" fill="url(#gemYellow)"/><circle cx="20" cy="20" r="13.5" fill="url(#gemGreen)"/><circle cx="20" cy="4" r="14" fill="url(#gemBlue)"/></g></svg>`;
-const MINI_OPENAI_SVG = `<svg class="mini-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M22.282 9.821a5.985 5.985 0 0 0-.516-4.91 6.046 6.046 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a5.985 5.985 0 0 0-3.998 2.9 6.046 6.046 0 0 0 .743 7.097 5.98 5.98 0 0 0 .51 4.911 6.051 6.051 0 0 0 6.515 2.9A5.985 5.985 0 0 0 13.26 24a6.056 6.056 0 0 0 5.772-4.206 5.99 5.99 0 0 0 3.997-2.9 6.056 6.056 0 0 0-.747-7.073zM13.26 22.43a4.476 4.476 0 0 1-2.876-1.04l.141-.081 4.779-2.758a.795.795 0 0 0 .392-.681v-6.737l2.02 1.168a.071.071 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494zM3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085 4.783 2.759a.771.771 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646zM2.34 7.896a4.485 4.485 0 0 1 2.366-1.973V11.6a.766.766 0 0 0 .388.676l5.815 3.355-2.02 1.168a.076.076 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.076.076 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667zm2.01-3.023l-.141-.085-4.774-2.782a.776.776 0 0 0-.785 0L9.409 9.23V6.897a.066.066 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.795.795 0 0 0-.393.681zm1.097-2.365l2.602-1.5 2.607 1.5v2.999l-2.597 1.5-2.607-1.5z"/></svg>`;
-const MINI_ARROW_SVG = `<svg class="mini-arrow" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6h7M6.8 3.2L9.5 6 6.8 8.8"/></svg>`;
+// Modal refs
+const actionModal = $('action-modal');
+const modalTitle = $('modal-title');
+const modalBody = $('modal-body');
+const modalCancel = $<HTMLButtonElement>('modal-cancel');
+const modalOk = $<HTMLButtonElement>('modal-ok');
 
-function esc(s: unknown): string {
-  return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+if (isEmbedded && modelDock) {
+  modelDock.classList.add('is-embedded');
 }
 
-function relPath(full: string, cwd: string): string {
-  if (!cwd) return full;
-  const nf = full.replace(/\\/g, '/');
-  const nc = cwd.replace(/\\/g, '/').replace(/\/$/, '');
-  return nf.toLowerCase().startsWith(nc.toLowerCase() + '/') ? nf.slice(nc.length + 1) : full;
+// ---------- Helpers ----------
+
+const EFFORT_LABELS: Record<string, string> = {
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最高',
+  ultra: '超高',
+};
+
+function effortLabel(e: string): string {
+  const k = (e || 'medium').toLowerCase();
+  return EFFORT_LABELS[k] || e || '中';
 }
 
-function fmtDur(s: number | null | undefined): string {
-  if (s == null || Number.isNaN(s)) return '';
-  const sec = Math.max(0, Math.floor(s));
+// Compact model name for sidebar & header (e.g. "6.2astra", "6.2sol")
+function fmtModelName(m?: string): string {
+  if (!m) return '默认';
+  const raw = m.trim();
+  const low = raw.toLowerCase();
+  const match = low.match(/^gpt-?(\d+(?:\.\d+)?)(?:-(.+))?$/);
+  if (match) {
+    const ver = match[1];
+    const suffix = (match[2] || '').replace(/-codex$/i, '').replace(/[^a-z0-9]/g, '');
+    return suffix ? `${ver}${suffix}` : `gpt${ver}`;
+  }
+  return raw.length > 16 ? raw.slice(0, 15) + '…' : raw;
+}
+
+// Native GPT-style full model name for dock pill, popover & model menu (e.g. "GPT-6.2 Sol")
+function fmtModelFull(m?: string): string {
+  if (!m) return '默认';
+  const raw = m.trim();
+  const low = raw.toLowerCase();
+  const match = low.match(/^gpt-?(\d+(?:\.\d+)?)(?:-(.+))?$/);
+  if (match) {
+    const ver = match[1];
+    const rest = match[2] || '';
+    if (!rest) return `GPT-${ver}`;
+    const words = rest
+      .split(/[-_\s]+/)
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1));
+    return `GPT-${ver} ${words.join(' ')}`;
+  }
+  return raw;
+}
+
+function fmtShortTime(ts?: string): string {
+  if (!ts) return '';
+  // Already formatted like "2026-12-02 18:51:13" or "12-02 18:51"
+  const m = ts.match(/(\d{2}-\d{2})\s+(\d{2}:\d{2})/);
+  if (m) return `${m[1]} ${m[2]}`;
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return ts.slice(0, 16);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+function fmtResetTime(w?: RateWindow | null): string {
+  if (!w) return '';
+  if (w.resets_fmt) return `重置 ${fmtShortTime(w.resets_fmt)}`;
+  if (!w.resets_at) return '';
+  const d = new Date(w.resets_at * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `重置 ${mm}-${dd} ${hh}:${mi}`;
+}
+
+function fmtDuration(sec?: number | null): string {
+  if (sec == null || sec < 0) return '';
+  if (sec < 60) return `${Math.round(sec)}秒`;
   const m = Math.floor(sec / 60);
-  const r = sec % 60;
-  return m > 0 ? `${m}分${String(r).padStart(2, '0')}秒` : `${r}秒`;
+  const s = Math.round(sec % 60);
+  return s > 0 ? `${m}分${s}秒` : `${m}分`;
 }
 
-function fmtClock(ts: string | undefined): string {
-  if (!ts || ts === '-') return '';
-  return ts.length >= 16 ? ts.slice(5, 16) : ts;
+function fmtTokens(n?: number): string {
+  if (!n || n <= 0) return '';
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M tokens`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k tokens`;
+  return `${n} tokens`;
 }
 
-function formatInline(raw: string): string {
-  // Extract inline code spans first so markdown syntax inside backticks is untouched
-  const codes: string[] = [];
-  let text = raw.replace(/`([^`]+)`/g, (_m, code: string) => {
-    const idx = codes.length;
-    codes.push(`<code class="inline-code">${esc(code)}</code>`);
+function sessionTitle(s: SessionItem): string {
+  if (s.title) return s.title;
+  const firstPrompt = (s.turns && s.turns[0]?.prompt) || '';
+  const firstLine = firstPrompt.split('\n').map((x) => x.trim()).find(Boolean) || '';
+  return firstLine || s.session_id.slice(0, 10);
+}
+
+function getActiveSession(state: MonitorState): SessionItem | null {
+  const sessions = state.sessions || [];
+  if (!sessions.length) return null;
+  if (!autoFollow && selectedSessionId) {
+    const found = sessions.find((s) => s.session_id === selectedSessionId);
+    if (found) return found;
+  }
+  const running = sessions.find((s) => s.status === 'running');
+  if (autoFollow && running) return running;
+  const boundId = state.active_thread?.session_id || '';
+  if (boundId) {
+    const bound = sessions.find((s) => s.session_id === boundId);
+    if (bound) return bound;
+  }
+  if (selectedSessionId) {
+    const found = sessions.find((s) => s.session_id === selectedSessionId);
+    if (found) return found;
+  }
+  return sessions[0];
+}
+
+const GEMINI_SVG = `<svg class="mini-icon" viewBox="0 0 24 24" aria-hidden="true"><g clip-path="url(#gemStarClip)"><rect width="24" height="24" fill="#4285F4"/><circle cx="4" cy="4" r="14" fill="url(#gemRed)"/><circle cx="4" cy="20" r="14" fill="url(#gemYellow)"/><circle cx="20" cy="20" r="13.5" fill="url(#gemGreen)"/><circle cx="20" cy="4" r="14" fill="url(#gemBlue)"/></g></svg>`;
+const CODEX_SVG = `<svg class="mini-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M22.28 9.82a5.98 5.98 0 0 0-.52-4.91 6.05 6.05 0 0 0-6.51-2.9A6.07 6.07 0 0 0 4.98 4.18a5.98 5.98 0 0 0-4 2.9 6.05 6.05 0 0 0 .74 7.1 5.98 5.98 0 0 0 .51 4.91 6.05 6.05 0 0 0 6.51 2.9 5.98 5.98 0 0 0 4.5 2.01 6.06 6.06 0 0 0 5.77-4.21 5.99 5.99 0 0 0 4-2.9 6.06 6.06 0 0 0-.73-7.07zM13.22 22.43a4.48 4.48 0 0 1-2.88-1.04l.14-.08 4.78-2.76a.8.8 0 0 0 .39-.68v-6.74l2.02 1.17a.07.07 0 0 1 .04.05v5.58a4.5 4.5 0 0 1-4.49 4.5zM3.56 18.3a4.47 4.47 0 0 1-.54-3.01l.14.08 4.78 2.76a.77.77 0 0 0 .78 0l5.84-3.37v2.33a.08.08 0 0 1-.03.06l-4.84 2.79a4.5 4.5 0 0 1-6.13-1.64zM2.3 7.9a4.49 4.49 0 0 1 2.37-1.97V11.6a.77.77 0 0 0 .39.68l5.81 3.35-2.02 1.17a.08.08 0 0 1-.07 0l-4.83-2.79A4.5 4.5 0 0 1 2.3 7.9zm16.6 3.86-5.84-3.38 2.02-1.16a.08.08 0 0 1 .07 0l4.83 2.79a4.49 4.49 0 0 1-.68 8.1v-5.67a.79.79 0 0 0-.4-.68zm2.01-3.02-.14-.09-4.77-2.78a.78.78 0 0 0-.79 0L9.37 9.23V6.9a.07.07 0 0 1 .03-.06l4.83-2.79a4.5 4.5 0 0 1 6.68 4.66zM8.27 12.87 6.25 11.7a.08.08 0 0 1-.04-.06V6.07a4.5 4.5 0 0 1 7.38-3.45l-.14.08-4.78 2.76a.8.8 0 0 0-.39.68zm1.1-2.37 2.6-1.5 2.6 1.5v3l-2.6 1.5-2.6-1.5z"/></svg>`;
+
+// ---------- Transport (HTTP Web Mode vs MCP App Mode) ----------
+
+async function callPluginTool<T = Record<string, unknown>>(
+  name: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  if (isWebMode) {
+    const resp = await fetch('/api/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tool: name, arguments: args }),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return (await resp.json()) as T;
+  }
+  const res = await app.callServerTool({ name, arguments: args });
+  const text = (res?.content || [])
+    .map((c: { type?: string; text?: string }) => (c.type === 'text' ? c.text || '' : ''))
+    .join('\n')
+    .trim();
+  if (!text) return {} as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return { raw: text } as unknown as T;
+  }
+}
+
+async function fetchState(forceFull = false): Promise<MonitorState | null> {
+  const fp = forceFull ? '' : lastFingerprint;
+  if (isWebMode) {
+    const qs = new URLSearchParams();
+    if (fp) qs.set('last_fingerprint', fp);
+    if (selectedSessionId) qs.set('session_id', selectedSessionId);
+    const resp = await fetch(`/api/state?${qs.toString()}`, { cache: 'no-store' });
+    if (!resp.ok) return null;
+    return (await resp.json()) as MonitorState;
+  }
+  return await callPluginTool<MonitorState>('poll_codex_state', {
+    last_fingerprint: fp,
+    session_id: selectedSessionId || '',
+  });
+}
+
+// ---------- Theme ----------
+
+function initTheme(): void {
+  const saved = localStorage.getItem('ag-codex-theme') || 'light';
+  applyTheme(saved === 'dark' ? 'dark' : 'light');
+}
+
+function applyTheme(mode: 'light' | 'dark'): void {
+  document.documentElement.dataset.theme = mode;
+  localStorage.setItem('ag-codex-theme', mode);
+  try {
+    applyDocumentTheme(mode);
+  } catch {
+    // ignore outside MCP host
+  }
+  if (themeBtn) {
+    themeBtn.innerHTML =
+      mode === 'dark'
+        ? `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="3.6"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"/></svg><span>浅色</span>`
+        : `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.2 12.1A6.5 6.5 0 0 1 7.9 3.8a6.5 6.5 0 1 0 8.3 8.3z"/></svg><span>深色</span>`;
+  }
+}
+
+// ---------- Markdown Renderer (with syntax highlighting) ----------
+
+function renderInlineMd(text: string): string {
+  const codeSpans: string[] = [];
+  let s = text.replace(/`([^`\n]+)`/g, (_m, code) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`<code class="inline-code">${escHtml(code)}</code>`);
     return `\u0000CODE${idx}\u0000`;
   });
-  text = esc(text);
-  // Markdown links [label](<path>) or [label](path)
-  text = text.replace(/\[([^\]]+)\]\(&lt;([^&]+)&gt;\)/g, '<code class="inline-code">$1</code>');
-  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<code class="inline-code">$1</code>');
-  // Bold / italic / strikethrough
-  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-  text = text.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1<em>$2</em>');
-  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_m, i: string) => codes[Number(i)] || '');
-  return text;
+  s = escHtml(s);
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+  s = s.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,
+    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
+  );
+  s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeSpans[Number(i)] || '');
+  return s;
 }
 
-function splitTableRow(line: string): string[] {
-  const s = line.trim().replace(/^\|/, '').replace(/\|$/, '');
-  const cells: string[] = [];
-  let cur = '';
-  let inCode = false;
-  for (let i = 0; i < s.length; i += 1) {
-    const ch = s[i];
-    if (ch === '`') {
-      inCode = !inCode;
-      cur += ch;
-    } else if (ch === '|' && !inCode) {
-      cells.push(cur.trim());
-      cur = '';
-    } else {
-      cur += ch;
-    }
-  }
-  cells.push(cur.trim());
-  return cells;
-}
-
-function isTableDivider(line: string): boolean {
-  const t = line.trim();
-  if (!t.includes('-')) return false;
-  return /^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(t);
-}
-
-function formatRichText(text: string): string {
-  if (!text) return '';
-  const lines = text.replace(/\r\n/g, '\n').trim().split('\n');
-  const out: string[] = [];
-  const listPattern = /^(\s*)([-*]|\d+\.)\s+(\S.*)$/;
+function renderMarkdown(md: string): string {
+  if (!md) return '';
+  const lines = md.replace(/\r\n/g, '\n').split('\n');
+  let html = '';
   let i = 0;
-
   while (i < lines.length) {
     const line = lines[i];
-    i += 1;
-    const trimmed = line.trim();
-
-    if (!trimmed) continue;
-
-    // Fenced code block
-    const fence = trimmed.match(/^```(\S*)/);
+    const fence = line.match(/^```(\S*)\s*$/);
     if (fence) {
+      const lang = fence[1] || '';
       const buf: string[] = [];
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
         buf.push(lines[i]);
-        i += 1;
+        i++;
       }
-      if (i < lines.length) i += 1;
-      out.push(`<pre class="md-code"><code>${esc(buf.join('\n'))}</code></pre>`);
+      if (i < lines.length) i++;
+      html += `<pre class="md-code"><code>${highlightCode(buf.join('\n'), lang)}</code></pre>`;
       continue;
     }
-
-    // Horizontal rule
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      out.push('<hr class="md-hr" />');
+    if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
+      html += '<hr class="md-hr"/>';
+      i++;
       continue;
     }
-
-    // Headings
-    const heading = trimmed.match(/^(#{1,4})\s+(.+)$/);
-    if (heading) {
-      const lvl = Math.min(4, heading[1].length);
-      out.push(`<h${lvl + 1} class="md-h md-h${lvl}">${formatInline(heading[2])}</h${lvl + 1}>`);
+    const hd = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hd) {
+      const lvl = hd[1].length;
+      html += `<div class="md-h md-h${lvl}">${renderInlineMd(hd[2])}</div>`;
+      i++;
       continue;
     }
-
-    // GFM Table
-    if (trimmed.includes('|') && i < lines.length && isTableDivider(lines[i])) {
-      const headers = splitTableRow(trimmed);
-      i += 1;
+    if (line.startsWith('>')) {
+      const qLines: string[] = [];
+      while (i < lines.length && lines[i].startsWith('>')) {
+        qLines.push(lines[i].replace(/^>\s?/, ''));
+        i++;
+      }
+      html += `<blockquote class="md-quote">${qLines.map(renderInlineMd).join('<br/>')}</blockquote>`;
+      continue;
+    }
+    if (
+      line.includes('|') &&
+      i + 1 < lines.length &&
+      /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
+    ) {
+      const parseRow = (r: string) =>
+        r
+          .trim()
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => c.trim());
+      const headers = parseRow(line);
+      i += 2;
       const rows: string[][] = [];
-      while (i < lines.length) {
-        const rowLine = lines[i].trim();
-        if (!rowLine || !rowLine.includes('|')) break;
-        rows.push(splitTableRow(rowLine));
-        i += 1;
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') {
+        rows.push(parseRow(lines[i]));
+        i++;
       }
-      const thHtml = headers.map((h) => `<th>${formatInline(h)}</th>`).join('');
-      const bodyHtml = rows
-        .map((r) => `<tr>${headers.map((_h, ci) => `<td>${formatInline(r[ci] ?? '')}</td>`).join('')}</tr>`)
-        .join('');
-      out.push(
-        `<div class="table-wrap"><table class="md-table"><thead><tr>${thHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`
-      );
+      html += `<div class="table-wrap"><table class="md-table"><thead><tr>${headers
+        .map((h) => `<th>${renderInlineMd(h)}</th>`)
+        .join('')}</tr></thead><tbody>${rows
+        .map((r) => `<tr>${r.map((c) => `<td>${renderInlineMd(c)}</td>`).join('')}</tr>`)
+        .join('')}</tbody></table></div>`;
       continue;
     }
-
-    // Blockquote
-    if (trimmed.startsWith('>')) {
-      const qLines = [trimmed.replace(/^>\s?/, '')];
-      while (i < lines.length && lines[i].trim().startsWith('>')) {
-        qLines.push(lines[i].trim().replace(/^>\s?/, ''));
-        i += 1;
+    if (/^\s*(?:[-*+]|\d+\.)\s+/.test(line)) {
+      const items: Array<{ text: string; nested: boolean }> = [];
+      while (i < lines.length && /^\s*(?:[-*+]|\d+\.)\s+/.test(lines[i])) {
+        const m = lines[i].match(/^(\s*)(?:[-*+]|\d+\.)\s+(.*)$/);
+        if (m) items.push({ text: m[2], nested: m[1].length >= 2 });
+        i++;
       }
-      out.push(`<blockquote class="md-quote">${formatInline(qLines.join(' '))}</blockquote>`);
+      html += `<ul class="rich-list">${items
+        .map((it) => `<li${it.nested ? ' class="nested-li"' : ''}>${renderInlineMd(it.text)}</li>`)
+        .join('')}</ul>`;
       continue;
     }
-
-    // Unordered or ordered list (with nested indent support)
-    let item = line.match(listPattern);
-    if (item) {
-      const ordered = /^\d+\.$/.test(item[2]);
-      const tag = ordered ? 'ol' : 'ul';
-      const items: string[] = [];
-      while (true) {
-        const nested = item[1].length >= 2;
-        items.push(`<li${nested ? ' class="nested-li"' : ''}>${formatInline(item[3])}</li>`);
-        if (i === lines.length) break;
-        item = lines[i].match(listPattern);
-        if (!item || (item[1].length === 0 && /^\d+\.$/.test(item[2]) !== ordered)) break;
-        i += 1;
-      }
-      out.push(`<${tag} class="rich-list${ordered ? ' ordered' : ''}">${items.join('')}</${tag}>`);
+    if (!line.trim()) {
+      i++;
       continue;
     }
-
-    // Normal paragraph (merge consecutive plain lines, respecting explicit line breaks)
-    const para = [formatInline(trimmed)];
-    while (i < lines.length) {
-      const cur = lines[i];
-      const ct = cur.trim();
-      if (
-        !ct ||
-        ct.startsWith('```') ||
-        ct.startsWith('>') ||
-        /^(#{1,4})\s+/.test(ct) ||
-        /^(-{3,}|\*{3,}|_{3,})$/.test(ct) ||
-        listPattern.test(cur) ||
-        (ct.includes('|') && i + 1 < lines.length && isTableDivider(lines[i + 1]))
-      ) {
-        break;
-      }
-      para.push(formatInline(ct));
-      i += 1;
+    const pLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== '' &&
+      !/^```/.test(lines[i]) &&
+      !/^#{1,4}\s/.test(lines[i]) &&
+      !/^>/.test(lines[i]) &&
+      !/^\s*(?:[-*+]|\d+\.)\s+/.test(lines[i])
+    ) {
+      pLines.push(lines[i]);
+      i++;
     }
-    out.push(`<p>${para.join('<br />')}</p>`);
+    html += `<p>${pLines.map(renderInlineMd).join('<br/>')}</p>`;
   }
-  return out.join('');
+  return html;
 }
 
-function renderDiff(diff: string): string {
-  if (!diff) return '<div class="diff-line muted">(无 diff)</div>';
-  return diff
-    .split('\n')
-    .map((ln) => {
-      let cls = 'diff-line';
-      if (ln.startsWith('@@')) cls += ' diff-hunk';
-      else if (ln.startsWith('+') && !ln.startsWith('+++')) cls += ' diff-add';
-      else if (ln.startsWith('-') && !ln.startsWith('---')) cls += ' diff-del';
-      return `<div class="${cls}">${esc(ln)}</div>`;
-    })
-    .join('');
-}
+// ---------- Render Quota Card ----------
 
-function captureExpanded(): void {
-  expandedKeys.clear();
-  document.querySelectorAll<HTMLDetailsElement>('details[data-key]').forEach((el) => {
-    const k = el.dataset.key;
-    if (!k) return;
-    if (el.open) expandedKeys.add(k);
-    if (el.classList.contains('trace-drawer')) {
-      userToggledTraces.set(k, el.open);
-    } else if (el.classList.contains('proj-group')) {
-      userToggledGroups.set(k, el.open);
-    }
-  });
-}
-
-function setLiveBadge(live: boolean, label: string): void {
-  const pill = document.getElementById('live-pill');
-  const txt = document.getElementById('live-text');
-  if (!pill || !txt) return;
-  pill.classList.toggle('offline', !live);
-  txt.textContent = label;
-}
-
-function fmtCompactTok(n: number): string {
-  if (!n) return '';
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
-}
-
-function applyTheme(theme: string | undefined): void {
-  const mode = theme === 'dark' ? 'dark' : 'light';
-  document.documentElement.setAttribute('data-theme', mode);
-  const themeBtn = document.getElementById('theme-btn');
-  if (themeBtn) {
-    themeBtn.innerHTML = mode === 'dark' ? SUN_SVG : MOON_SVG;
-    themeBtn.title = mode === 'dark' ? '切换浅色主题' : '切换深色主题';
-  }
-  if (app) {
-    try {
-      applyDocumentTheme(mode);
-    } catch {
-      // Ignore
-    }
-  }
-}
-
-function matchesSearch(s: Session): boolean {
-  const q = searchQuery.trim().toLowerCase();
-  if (!q) return true;
-  const blob = s.project + ' ' + s.cwd + ' ' + s.model + ' ' + s.turns.map((t) => t.prompt + ' ' + t.final_message).join(' ');
-  return blob.toLowerCase().includes(q);
-}
-
-function matchesDispatch(session: Session, dispatchId: string): boolean {
-  return session.session_id === dispatchId || !!session.dispatch_ids?.includes(dispatchId)
-    || session.turns.some((turn) => turn.dispatch_id === dispatchId);
-}
-
-function findPinnedSession(sessions: Session[]): Session | undefined {
-  if (!pinnedTarget) return;
-  const { dispatchId, sessionId } = pinnedTarget;
-  return (dispatchId ? sessions.find((s) => matchesDispatch(s, dispatchId)) : undefined)
-    || sessions.find((s) => s.session_id === sessionId);
-}
-
-function runningKey(session: Session): string {
-  const turn = session.turns[session.turns.length - 1];
-  return turn?.dispatch_id ? `dispatch:${turn.dispatch_id}` : `${session.session_id}:${turn?.turn_id || ''}`;
-}
-
-function findPinnedTurn(session: Session, dispatchId?: string): Turn | undefined {
-  const latest = session.turns[session.turns.length - 1];
-  if (!dispatchId) return latest;
-  return session.turns.find((turn) => turn.dispatch_id === dispatchId)
-    || (session.session_id === dispatchId && !latest?.dispatch_id ? latest : undefined);
-}
-
-function sessionDisplayTitle(s: Session): string {
-  if (s.title && s.title.trim()) return s.title.trim();
-  const first = ((s.turns[0]?.prompt || '').split('\n')[0] || '').trim();
-  return first || 'Codex 对话';
-}
-
-function renderQuota(): void {
-  const el = document.getElementById('quota-bar');
-  if (!el) return;
-  if (state.rate_limits && (state.rate_limits.primary || state.rate_limits.secondary)) {
-    lastRateLimits = state.rate_limits;
-  }
-  const rl = state.rate_limits || lastRateLimits;
-  if (!rl || (!rl.primary && !rl.secondary)) {
-    el.style.display = 'flex';
-    el.innerHTML = `<div class="quota-head"><span>Codex 额度</span><span class="quota-reset">暂无记录</span></div>`;
+function renderQuota(state: MonitorState): void {
+  if (!quotaBar) return;
+  const rl = state.rate_limits;
+  const plan = (rl?.plan_type || state.plan_type || '').toUpperCase();
+  const primary = rl?.primary;
+  const secondary = rl?.secondary;
+  if (!primary && !secondary) {
+    quotaBar.innerHTML = `
+      <div class="quota-top">
+        <span class="quota-title">Codex 额度</span>
+        ${plan ? `<span class="quota-plan">${escHtml(plan)}</span>` : ''}
+      </div>
+      <div class="quota-reset">正在同步额度…</div>`;
     return;
   }
-  const renderWin = (label: string, w?: RateLimitWindow | null): string => {
+  const barHtml = (label: string, w?: RateWindow | null) => {
     if (!w) return '';
-    const rem = Math.max(0, Math.min(100, w.remaining_percent ?? (100 - w.used_percent)));
-    const cls = rem <= 15 ? 'crit' : rem <= 35 ? 'warn' : '';
-    const reset = w.resets_fmt && w.resets_fmt !== '-' ? `重置 ${w.resets_fmt.slice(5, 16)}` : '';
+    const rem = Math.max(0, Math.min(100, Math.round(w.remaining_percent ?? 100 - (w.used_percent || 0))));
+    const cls = rem <= 10 ? 'crit' : rem <= 25 ? 'warn' : '';
     return `
       <div class="quota-row">
-        <div class="quota-label"><span>${esc(label)}</span><span class="quota-val">余 ${rem.toFixed(0)}%</span></div>
+        <div class="quota-row-head"><span>${label}</span><span class="quota-pct">余 ${rem}%</span></div>
         <div class="quota-track"><div class="quota-fill ${cls}" style="width:${rem}%"></div></div>
-        ${reset ? `<div class="quota-reset">${esc(reset)}</div>` : ''}
+        ${fmtResetTime(w) ? `<div class="quota-reset">${escHtml(fmtResetTime(w))}</div>` : ''}
       </div>`;
   };
-  el.style.display = 'flex';
-  el.innerHTML = `
-    <div class="quota-head">
-      <span>Codex 额度</span>
-      ${rl.plan_type ? `<span class="plan-pill">${esc(rl.plan_type)}</span>` : ''}
+  quotaBar.innerHTML = `
+    <div class="quota-top">
+      <span class="quota-title">Codex 额度</span>
+      ${plan ? `<span class="quota-plan">${escHtml(plan)}</span>` : ''}
     </div>
-    ${renderWin('5小时窗口', rl.primary)}
-    ${renderWin('7天周额度', rl.secondary)}`;
+    ${barHtml('5小时窗口', primary)}
+    ${barHtml('7天周额度', secondary)}`;
 }
 
-let lastModelBarKey = '';
+// ---------- Render Sidebar ----------
 
-function renderModelBar(): void {
-  const mSel = document.getElementById('model-select') as HTMLSelectElement | null;
-  const eSel = document.getElementById('effort-select') as HTMLSelectElement | null;
-  if (!mSel || !eSel) return;
-  const models = [...(state.available_models || [])];
-  const cfg = state.model_config || { model: '', effort: '' };
-  if (cfg.model && !models.some((m) => m.slug === cfg.model)) {
-    models.unshift({ slug: cfg.model, name: cfg.model, efforts: ['low', 'medium', 'high', 'xhigh'] });
-  }
-  const activeM = models.find((m) => m.slug === cfg.model);
-  const efforts = activeM?.efforts?.length ? activeM.efforts : ['low', 'medium', 'high', 'xhigh'];
-  const key = JSON.stringify([models.map((m) => [m.slug, m.efforts]), cfg.model, cfg.effort]);
-  if (key === lastModelBarKey) return;
-  if (document.activeElement === mSel || document.activeElement === eSel) return;
-  lastModelBarKey = key;
-  mSel.innerHTML = `<option value="">默认模型 (自动)</option>` + models
-    .map((m) => `<option value="${esc(m.slug)}"${m.slug === cfg.model ? ' selected' : ''}>${esc(m.name)}</option>`)
-    .join('');
-  eSel.innerHTML = `<option value="">自动</option>` + efforts
-    .map((ef) => `<option value="${esc(ef)}"${ef === cfg.effort ? ' selected' : ''}>${esc(ef)}</option>`)
-    .join('');
-}
+function renderSidebar(state: MonitorState, activeSess: SessionItem | null): void {
+  if (!sideList) return;
+  const allSessions = state.sessions || [];
+  const projMetas = state.projects || [];
+  const boundId = state.active_thread?.session_id || '';
+  const activeId = activeSess?.session_id || '';
+  const q = searchQuery.trim().toLowerCase();
 
-async function callPluginTool(name: string, args: Record<string, unknown>): Promise<void> {
-  if (!app) return;
-  try {
-    stateEpoch += 1;
-    const res = await app.callServerTool({ name, arguments: args });
-    if (res.isError) {
-      const msg = (res.structuredContent as { error?: string } | undefined)?.error || '操作失败，请检查输入';
-      showModal('操作失败', [], () => {}, msg);
-      return;
-    }
-    if (isDashboardState(res.structuredContent)) {
-      applyIncoming(res.structuredContent);
-    }
-  } catch (err) {
-    showModal('操作失败', [], () => {}, String(err || '未知错误'));
-  }
-}
-
-function showModal(
-  title: string,
-  fields: Array<{ id: string; label: string; value?: string; placeholder?: string }>,
-  onConfirm: (vals: Record<string, string>) => void,
-  message?: string,
-): void {
-  const modal = document.getElementById('action-modal');
-  const titleEl = document.getElementById('modal-title');
-  const bodyEl = document.getElementById('modal-body');
-  const cancelBtn = document.getElementById('modal-cancel');
-  const okBtn = document.getElementById('modal-ok');
-  if (!modal || !titleEl || !bodyEl || !cancelBtn || !okBtn) return;
-  titleEl.textContent = title;
-  bodyEl.innerHTML =
-    (message ? `<div style="font-size:12px;color:var(--ink-2)">${esc(message)}</div>` : '') +
-    fields
+  if (sessSelect) {
+    sessSelect.innerHTML = allSessions
       .map(
-        (f) => `<label class="modal-field"><span>${esc(f.label)}</span><input id="mf-${esc(f.id)}" value="${esc(f.value || '')}" placeholder="${esc(f.placeholder || '')}" /></label>`,
+        (s) =>
+          `<option value="${escHtml(s.session_id)}"${s.session_id === activeId ? ' selected' : ''}>${escHtml(
+            (s.project ? `[${s.project}] ` : '') + sessionTitle(s),
+          )}</option>`,
       )
       .join('');
-  modal.classList.add('open');
-  const close = () => {
-    modal.classList.remove('open');
-    modal.onclick = null;
-  };
-  const submit = () => {
-    const vals: Record<string, string> = {};
-    for (const f of fields) {
-      const inp = document.getElementById(`mf-${f.id}`) as HTMLInputElement | null;
-      vals[f.id] = inp ? inp.value.trim() : '';
-    }
-    close();
-    onConfirm(vals);
-  };
-  cancelBtn.onclick = close;
-  okBtn.onclick = submit;
-  modal.onclick = (e) => {
-    if (e.target === modal) close();
-  };
-  const firstInput = bodyEl.querySelector<HTMLInputElement>('input');
-  if (firstInput) {
-    setTimeout(() => firstInput.focus(), 20);
-  }
-  bodyEl.querySelectorAll<HTMLInputElement>('input').forEach((inp) => {
-    inp.onkeydown = (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); submit(); }
-      else if (e.key === 'Escape') { e.preventDefault(); close(); }
-    };
-  });
-}
-
-async function bindActiveThread(sessionId: string, sess?: Session): Promise<void> {
-  if (!app) return;
-  const title = sess ? sessionDisplayTitle(sess) : '';
-  const validModel = sess?.model && !['unknown', 'config default', 'codex'].includes(sess.model) ? sess.model : '';
-  const validEffort = sess?.effort || '';
-  if (sessionId && validModel) {
-    state.model_config = { model: validModel, effort: validEffort };
-    renderModelBar();
-  }
-  try {
-    stateEpoch += 1;
-    const res = await app.callServerTool({
-      name: 'select_codex_thread',
-      arguments: {
-        session_id: sessionId,
-        cwd: sess?.cwd || '',
-        title,
-        project: sess?.project || '',
-        model: validModel,
-        effort: validEffort,
-      },
-    });
-    if (!res.isError && isDashboardState(res.structuredContent)) {
-      applyIncoming(res.structuredContent);
-    }
-    const ctxText = sessionId
-      ? `用户在 Codex Monitor 中选择了对话「${title}」（session_id=${sessionId}, cwd=${sess?.cwd || ''}）。接下来的 Antigravity → Codex 任务请在该对话内执行。`
-      : '用户解除了 Codex 对话锁定，后续任务可新建独立对话。';
-    await app.updateModelContext({ content: [{ type: 'text', text: ctxText }] });
-  } catch {
-    // Ignore host context errors
-  }
-}
-
-function selectSession(sessionId: string | null): void {
-  pinnedTarget = null;
-  runningAtPinRelease = null;
-  const running = state.sessions?.find((s) => s.status === 'running' && matchesSearch(s));
-  lastRunningJumpKey = running ? runningKey(running) : '';
-  selectedSid = sessionId;
-  const sess = (state.sessions || []).find((s) => s.session_id === sessionId);
-  if (sessionId && sess) {
-    void bindActiveThread(sessionId, sess);
-  }
-  render();
-}
-
-function render(focusedTurn?: Turn): void {
-  captureExpanded();
-  renderQuota();
-  renderModelBar();
-  const sessions = state.sessions || [];
-  const list = sessions.filter(matchesSearch);
-  const pinned = findPinnedSession(sessions);
-  const running = list.find((s) => s.status === 'running' && !runningAtPinRelease?.has(runningKey(s)));
-  const nextRunningKey = running ? runningKey(running) : '';
-
-  if (pinned && matchesSearch(pinned)) {
-    selectedSid = pinned.session_id;
-  } else if (autoFollow && !pinnedTarget && !focusedTurn) {
-    if (running && nextRunningKey !== lastRunningJumpKey) {
-      runningAtPinRelease = null;
-      lastRunningJumpKey = nextRunningKey;
-      selectedSid = running.session_id;
-    } else if (!selectedSid || !list.some((s) => s.session_id === selectedSid)) {
-      selectedSid = (running || list[0])?.session_id ?? null;
-    }
-  } else if (!selectedSid || !list.some((s) => s.session_id === selectedSid)) {
-    selectedSid = list[0]?.session_id ?? null;
   }
 
-  // Group sessions by Codex project (preserving Codex Desktop project_order and thread order)
-  type ProjectGroup = {
+  // Group sessions by project_id or project name
+  interface Group {
     key: string;
-    projectId: string;
+    project_id: string;
     name: string;
     cwd: string;
     order: number;
-    latestMs: number;
-    hasRunning: boolean;
-    sessions: Session[];
-  };
-  const groups: ProjectGroup[] = [];
-  const groupMap = new Map<string, ProjectGroup>();
-  if (!searchQuery.trim()) {
-    for (const pm of state.projects || []) {
-      const gKey = (pm.project_id || pm.cwd || pm.name).toLowerCase();
-      if (!groupMap.has(gKey)) {
-        const g: ProjectGroup = {
-          key: gKey,
-          projectId: pm.project_id,
-          name: pm.name,
-          cwd: pm.cwd,
-          order: pm.order,
-          latestMs: 0,
-          hasRunning: false,
-          sessions: [],
-        };
-        groupMap.set(gKey, g);
-        groups.push(g);
-      }
-    }
+    sessions: SessionItem[];
   }
-  for (const s of list) {
-    const gKey = (s.project_id || s.cwd || s.project || 'unknown').toLowerCase();
-    let g = groupMap.get(gKey);
-    const pOrder = typeof s.project_order === 'number' ? s.project_order : 9999;
-    const uMs = s.updated_ms || 0;
+  const groupMap = new Map<string, Group>();
+  for (const pm of projMetas) {
+    const key = pm.project_id || pm.cwd || pm.name;
+    groupMap.set(key, {
+      key,
+      project_id: pm.project_id,
+      name: pm.name,
+      cwd: pm.cwd,
+      order: pm.order ?? 999,
+      sessions: [],
+    });
+  }
+  for (const s of allSessions) {
+    const key = s.project_id || s.cwd || s.project || '默认项目';
+    let g = groupMap.get(key);
     if (!g) {
-      g = { key: gKey, projectId: s.project_id || '', name: s.project || '未命名项目', cwd: s.cwd || '', order: pOrder, latestMs: uMs, hasRunning: false, sessions: [] };
-      groupMap.set(gKey, g);
-      groups.push(g);
+      g = {
+        key,
+        project_id: s.project_id || '',
+        name: s.project || (s.cwd ? s.cwd.split(/[\\/]/).filter(Boolean).pop() || '默认项目' : '默认项目'),
+        cwd: s.cwd || '',
+        order: s.project_order ?? 9999,
+        sessions: [],
+      };
+      groupMap.set(key, g);
     }
-    if (!g.projectId && s.project_id) g.projectId = s.project_id;
-    if (pOrder < g.order) g.order = pOrder;
-    if (uMs > g.latestMs) g.latestMs = uMs;
-    if (s.status === 'running') g.hasRunning = true;
     g.sessions.push(s);
   }
-  groups.sort((a, b) => {
-    if (a.hasRunning !== b.hasRunning) return a.hasRunning ? -1 : 1;
-    if (a.order !== b.order) return a.order - b.order;
-    return b.latestMs - a.latestMs;
-  });
+
+  const groups = Array.from(groupMap.values())
+    .filter((g) => g.sessions.length > 0 || !q)
+    .sort((a, b) => a.order - b.order);
+
+  if (!groups.length) {
+    sideList.innerHTML = '<div class="empty-side">暂无 Codex 会话</div>';
+    return;
+  }
+
+  const parts: string[] = [];
   for (const g of groups) {
-    g.sessions.sort((a, b) => {
-      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-      const ao = typeof a.thread_order === 'number' ? a.thread_order : 9999;
-      const bo = typeof b.thread_order === 'number' ? b.thread_order : 9999;
-      if (ao !== bo) return ao - bo;
-      return (b.updated_ms || 0) - (a.updated_ms || 0);
-    });
+    const filtered = q
+      ? g.sessions.filter(
+          (s) =>
+            sessionTitle(s).toLowerCase().includes(q) ||
+            (g.name || '').toLowerCase().includes(q) ||
+            (s.model || '').toLowerCase().includes(q),
+        )
+      : g.sessions;
+    if (q && !filtered.length) continue;
+
+    const hasActive = filtered.some((s) => s.session_id === activeId || s.session_id === boundId);
+    const isOpen =
+      openProjects.size === 0 ? hasActive || groups.length <= 3 : openProjects.has(g.key) || hasActive || !!q;
+
+    const itemsHtml = filtered
+      .map((s) => {
+        const isActive = s.session_id === activeId;
+        const isBound = s.session_id === boundId;
+        const isAg = s.direction === 'ag_to_codex';
+        const iconHtml = isAg ? GEMINI_SVG : CODEX_SVG;
+        const dotCls = s.status === 'running' ? 'running' : 'done';
+        const title = sessionTitle(s);
+        const metaTxt = `${fmtModelName(s.model)}${s.updated_fmt ? ' · ' + fmtShortTime(s.updated_fmt) : ''}`;
+        return `
+          <div class="side-item${isActive ? ' active' : ''}${isBound ? ' is-bound' : ''}" data-sid="${escHtml(s.session_id)}" role="button" tabindex="0">
+            <div class="side-item-head">
+              <span class="side-title" title="${escHtml(title)}">${escHtml(title)}</span>
+              ${isBound ? '<span class="bound-tag">当前任务</span>' : ''}
+              <span class="row-acts">
+                <button class="row-icon-btn" data-act="rename-thread" data-sid="${escHtml(s.session_id)}" data-title="${escHtml(title)}" title="重命名对话">✎</button>
+                <button class="row-icon-btn danger" data-act="delete-thread" data-sid="${escHtml(s.session_id)}" title="删除对话">✕</button>
+              </span>
+              <span class="status-dot ${dotCls}"></span>
+            </div>
+            <div class="side-meta">
+              <span class="dir-icons">${iconHtml}</span>
+              <span class="side-meta-txt">${escHtml(metaTxt)}</span>
+            </div>
+          </div>`;
+      })
+      .join('');
+
+    const projActs = g.project_id
+      ? `<span class="row-acts">
+           <button class="row-icon-btn" data-act="rename-proj" data-pid="${escHtml(g.project_id)}" data-name="${escHtml(g.name)}" title="重命名项目">✎</button>
+           <button class="row-icon-btn danger" data-act="delete-proj" data-pid="${escHtml(g.project_id)}" data-name="${escHtml(g.name)}" title="移除项目">✕</button>
+         </span>`
+      : '';
+
+    parts.push(`
+      <details class="proj-group" data-pkey="${escHtml(g.key)}"${isOpen ? ' open' : ''}>
+        <summary class="proj-head">
+          <svg class="proj-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+          <svg class="proj-folder" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2.5 6.2A1.7 1.7 0 0 1 4.2 4.5h3.5l1.6 1.8h6.5a1.7 1.7 0 0 1 1.7 1.7v6.3a1.7 1.7 0 0 1-1.7 1.7H4.2a1.7 1.7 0 0 1-1.7-1.7V6.2z"/></svg>
+          <span class="proj-name" title="${escHtml(g.cwd || g.name)}">${escHtml(g.name)}</span>
+          ${projActs}
+          <span class="proj-count">${filtered.length}</span>
+        </summary>
+        <div class="proj-items">${itemsHtml}</div>
+      </details>`);
   }
 
-  // Session switcher (compact bar) grouped with optgroup
-  const sessSel = document.getElementById('sess-select') as HTMLSelectElement | null;
-  if (sessSel) {
-    sessSel.innerHTML = groups.length
-      ? groups
-          .map(
-            (g) =>
-              `<optgroup label="${esc(g.name)} (${g.sessions.length})">${g.sessions
-                .map((s) => {
-                  const mark = s.status === 'running' ? '● ' : '';
-                  const firstLine = sessionDisplayTitle(s).slice(0, 32);
-                  return `<option value="${esc(s.session_id)}"${s.session_id === selectedSid ? ' selected' : ''}>${mark}${esc(firstLine)} · ${s.turns.length}轮</option>`;
-                })
-                .join('')}</optgroup>`
-          )
-          .join('')
-      : '<option value="">暂无对话</option>';
+  sideList.innerHTML = parts.join('') || '<div class="empty-side">未匹配到相关对话</div>';
+}
+
+// ---------- Sticky Progress Bar ----------
+
+function updateStickyProgress(): void {
+  if (!stickyProgress) return;
+  const sess = getActiveSession(currentState);
+  const turns = sess?.turns || [];
+  const lastTurn = turns.length ? turns[turns.length - 1] : null;
+  const isRunning = sess?.status === 'running' || lastTurn?.status === 'running';
+
+  if (isRunning && lastTurn) {
+    const turnKey = `${sess?.session_id}:${lastTurn.turn_id}`;
+    lastRunningTurnKey = turnKey;
+    const startedMs = lastTurn.started_ms || (lastTurn.started_at ? new Date(lastTurn.started_at).getTime() : Date.now());
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
+    const cmds = lastTurn.cmd_count || 0;
+    const files = (lastTurn.files || []).length;
+    const pct = Math.min(
+      94,
+      Math.max(12, Math.round(14 + Math.min(48, elapsedSec * 0.45) + Math.min(24, cmds * 3.5) + Math.min(10, files * 2.5))),
+    );
+    const stats = [
+      cmds > 0 ? `${cmds} 条命令` : '',
+      files > 0 ? `${files} 处改动` : '',
+      fmtDuration(elapsedSec),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    stickyProgress.classList.remove('is-done');
+    stickyProgress.style.display = 'flex';
+    stickyProgress.innerHTML = `
+      <div class="prog-head">
+        <span><span class="spinner" style="margin-right:6px;vertical-align:-1px"></span>Codex 正在执行中${stats ? ' · ' + escHtml(stats) : ''}</span>
+        <span class="mono">${pct}%</span>
+      </div>
+      <div class="prog-track"><div class="prog-fill" style="width:${pct}%"></div></div>`;
+    return;
   }
 
-  // Wide sidebar: collapsible project groups
-  const sideEl = document.getElementById('side-list');
-  if (sideEl) {
-    sideEl.innerHTML = groups.length
-      ? groups
-          .map((g, gi) => {
-            const dKey = `proj:${g.key}`;
-            const containsSelected = g.sessions.some((s) => s.session_id === selectedSid);
-            const isOpen = userToggledGroups.has(dKey)
-              ? Boolean(userToggledGroups.get(dKey))
-              : containsSelected || g.hasRunning || gi === 0;
-            const boundSid = state.active_thread?.session_id || '';
-            const itemsHtml = g.sessions
-              .map((s) => {
-                const titleText = sessionDisplayTitle(s);
-                const isBound = boundSid === s.session_id;
-                const dirIcons = s.direction === 'codex_local'
-                  ? `<span class="dir-icons" title="Codex 本地对话">${MINI_OPENAI_SVG}</span>`
-                  : `<span class="dir-icons" title="Antigravity → Codex">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${MINI_OPENAI_SVG}</span>`;
-                return `
-                  <div class="side-item ${s.session_id === selectedSid ? 'active' : ''} ${isBound ? 'is-bound' : ''}" data-sid="${esc(s.session_id)}" data-title="${esc(titleText)}" data-cwd="${esc(s.cwd)}" role="button" tabindex="0">
-                    <div class="side-item-head">
-                      <span class="side-title">${s.pinned ? '📌 ' : ''}${esc(titleText)}</span>
-                      ${isBound ? '<span class="bound-tag">当前任务</span>' : ''}
-                      <span class="row-acts">
-                        <button class="row-icon-btn th-ren" type="button" title="重命名对话">✎</button>
-                        <button class="row-icon-btn danger th-del" type="button" title="归档/移除对话">×</button>
-                      </span>
-                      ${s.status === 'running' ? '<span class="status-dot running"></span>' : '<span class="status-dot done"></span>'}
-                    </div>
-                    <div class="side-meta">${dirIcons}<span class="side-meta-txt">${esc(s.model)} · ${esc(fmtClock(s.updated_fmt))}</span></div>
-                  </div>`;
-              })
-              .join('') || '<div class="empty-side" style="padding:8px 4px;text-align:left">暂无对话，点右上角 + 新建</div>';
-
-            const isRealProj = Boolean(g.projectId && g.projectId !== '__projectless__');
-            const projActs = isRealProj
-              ? `<span class="row-acts">
-                   <button class="row-icon-btn pr-new" type="button" title="在此项目新建对话" data-pid="${esc(g.projectId)}" data-cwd="${esc(g.cwd)}">+</button>
-                   <button class="row-icon-btn pr-ren" type="button" title="重命名项目" data-pid="${esc(g.projectId)}" data-pname="${esc(g.name)}">✎</button>
-                   <button class="row-icon-btn pr-open" type="button" title="在资源管理器中打开项目" data-cwd="${esc(g.cwd)}">📂</button>
-                   <button class="row-icon-btn danger pr-del" type="button" title="移除项目" data-pid="${esc(g.projectId)}" data-pname="${esc(g.name)}">×</button>
-                 </span>`
-              : (g.cwd ? `<span class="row-acts"><button class="row-icon-btn pr-open" type="button" title="在资源管理器中打开" data-cwd="${esc(g.cwd)}">📂</button></span>` : '');
-
-            return `
-              <details class="proj-group" data-key="${esc(dKey)}" ${isOpen ? 'open' : ''}>
-                <summary class="proj-head" title="${esc(g.cwd)}">
-                  <svg class="proj-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-                  <svg class="proj-folder" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 4.2a1.2 1.2 0 0 1 1.2-1.2h3.1l1.3 1.4H13a1.2 1.2 0 0 1 1.2 1.2v6.2A1.2 1.2 0 0 1 13 13H3a1.2 1.2 0 0 1-1.2-1.2V4.2z"/></svg>
-                  <span class="proj-name">${esc(g.name)}</span>
-                  ${g.hasRunning ? '<span class="status-dot running"></span>' : ''}
-                  ${projActs}
-                  <span class="proj-count">${g.sessions.length}</span>
-                </summary>
-                <div class="proj-items">${itemsHtml}</div>
-              </details>`;
-          })
-          .join('')
-      : '<div class="empty-side">暂无历史派单</div>';
-
-    sideEl.querySelectorAll<HTMLElement>('.side-item').forEach((btn) => {
-      const sid = btn.dataset.sid || '';
-      const curTitle = btn.dataset.title || '';
-      btn.onclick = () => selectSession(sid || null);
-      btn.querySelector<HTMLButtonElement>('.th-ren')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        showModal('重命名对话', [{ id: 'title', label: '对话标题', value: curTitle }], (v) => {
-          if (v.title) void callPluginTool('manage_codex_thread', { action: 'rename', session_id: sid, title: v.title });
-        });
-      });
-      btn.querySelector<HTMLButtonElement>('.th-del')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        showModal('删除对话', [], () => {
-          void callPluginTool('manage_codex_thread', { action: 'delete', session_id: sid });
-        }, `确定从插件与 Codex 中删除「${curTitle}」吗？`);
-      });
-    });
-
-    sideEl.querySelectorAll<HTMLButtonElement>('.pr-new').forEach((b) => {
-      b.onclick = (e) => {
-        e.preventDefault(); e.stopPropagation();
-        const pid = b.dataset.pid || '';
-        const cwd = b.dataset.cwd || '';
-        showModal('在项目中新建对话', [{ id: 'title', label: '对话标题', placeholder: '例如：网格收敛性检查' }], (v) => {
-          void callPluginTool('manage_codex_thread', { action: 'create', project_id: pid, cwd, title: v.title || '新对话' });
-        });
-      };
-    });
-    sideEl.querySelectorAll<HTMLButtonElement>('.pr-ren').forEach((b) => {
-      b.onclick = (e) => {
-        e.preventDefault(); e.stopPropagation();
-        const pid = b.dataset.pid || '';
-        const pname = b.dataset.pname || '';
-        showModal('重命名项目', [{ id: 'name', label: '项目名称', value: pname }], (v) => {
-          if (v.name) void callPluginTool('manage_codex_project', { action: 'rename', project_id: pid, name: v.name });
-        });
-      };
-    });
-    sideEl.querySelectorAll<HTMLButtonElement>('.pr-open').forEach((b) => {
-      b.onclick = (e) => {
-        e.preventDefault(); e.stopPropagation();
-        if (b.dataset.cwd) void callPluginTool('manage_codex_project', { action: 'open', root_path: b.dataset.cwd });
-      };
-    });
-    sideEl.querySelectorAll<HTMLButtonElement>('.pr-del').forEach((b) => {
-      b.onclick = (e) => {
-        e.preventDefault(); e.stopPropagation();
-        const pid = b.dataset.pid || '';
-        const pname = b.dataset.pname || '';
-        showModal('从 Codex 移除项目', [], () => {
-          void callPluginTool('manage_codex_project', { action: 'delete', project_id: pid });
-        }, `确定从 Codex 项目列表移除「${pname}」吗？（不会删除本地文件夹）`);
-      };
-    });
+  if (lastRunningTurnKey && sess && lastTurn && `${sess.session_id}:${lastTurn.turn_id}` === lastRunningTurnKey) {
+    lastRunningTurnKey = '';
+    doneBannerUntil = Date.now() + 4500;
+    doneBannerLabel =
+      lastTurn.status === 'rate_limited'
+        ? '额度已达上限'
+        : lastTurn.status === 'aborted' || lastTurn.status === 'stopped'
+          ? '已中止'
+          : '本轮执行完成';
   }
 
-  const sess = list.find((s) => s.session_id === selectedSid);
-  const feedEl = document.getElementById('chat-feed');
-  const metaEl = document.getElementById('thread-meta');
-  if (!feedEl) return;
+  if (Date.now() < doneBannerUntil) {
+    stickyProgress.classList.add('is-done');
+    stickyProgress.style.display = 'flex';
+    stickyProgress.innerHTML = `
+      <div class="prog-head">
+        <span>✓ ${escHtml(doneBannerLabel)}</span>
+        <span class="mono">100%</span>
+      </div>
+      <div class="prog-track"><div class="prog-fill" style="width:100%"></div></div>`;
+    return;
+  }
 
+  stickyProgress.style.display = 'none';
+}
+
+// ---------- Render Header & Chat Feed ----------
+
+function renderHeader(sess: SessionItem | null, state: MonitorState): void {
+  if (!threadMeta) return;
   if (!sess) {
-    if (metaEl) metaEl.innerHTML = '';
-    feedEl.innerHTML = `
+    threadMeta.innerHTML = `<div class="thread-name">等待 Codex 任务…</div><div class="thread-sub">派发任务或从左侧选择对话</div>`;
+    return;
+  }
+  const isBound = sess.session_id === (state.active_thread?.session_id || '');
+  const isRunning = sess.status === 'running';
+  const dirLabel = sess.direction === 'ag_to_codex' ? 'Antigravity → Codex' : 'Codex Desktop';
+  const turns = sess.turns || [];
+  const lastTok = turns.length ? turns[turns.length - 1]?.tokens : null;
+  const subParts = [
+    dirLabel,
+    fmtModelName(sess.model),
+    sess.effort || '',
+    turns.length ? `${turns.length} 轮` : '',
+    fmtTokens(sess.tokens_used || lastTok?.total),
+    lastTok?.cached_pct != null ? `${Math.round(lastTok.cached_pct)}% 缓存` : '',
+  ].filter(Boolean);
+
+  const title = sessionTitle(sess);
+  const fullTitle = (sess.project ? `${sess.project} · ` : '') + title;
+
+  threadMeta.innerHTML = `
+    <div class="thread-title-group">
+      <div class="thread-title-row">
+        ${isRunning ? '<span class="header-run-dot" title="执行中"></span>' : ''}
+        <span class="thread-name" title="${escHtml(fullTitle)}">${escHtml(fullTitle)}</span>
+        <button id="bind-pill" class="bind-pill${isBound ? '' : ' is-unbound'}" type="button"
+          data-sid="${escHtml(sess.session_id)}"
+          data-cwd="${escHtml(sess.cwd || '')}"
+          data-title="${escHtml(title)}"
+          data-proj="${escHtml(sess.project || '')}"
+          data-bound="${isBound ? '1' : '0'}">
+          ${isBound ? '已绑定为当前任务对话 · 解除' : '绑定为当前任务对话'}
+        </button>
+        ${
+          isRunning
+            ? `<button id="stop-task-btn" class="stop-task-btn" type="button" data-sid="${escHtml(sess.session_id)}" data-did="${escHtml((sess.dispatch_ids || [])[0] || '')}">中止任务</button>`
+            : ''
+        }
+      </div>
+      <div class="thread-sub">${escHtml(subParts.join(' · '))}</div>
+    </div>`;
+}
+
+function renderTraceEvent(ev: TraceEvent, sid: string, tid: string, idx: number): string {
+  const drawerKey = `${sid}:${tid}:ev:${idx}`;
+  const isOpenAttr = openDrawers.has(drawerKey) ? ' open' : '';
+  const kind = ev.kind || '';
+
+  if (kind === 'commentary') {
+    return `<div class="step step-note"><span class="step-icon">✦</span><div class="step-text">${renderMarkdown(ev.text || '')}</div></div>`;
+  }
+
+  if (kind === 'notice') {
+    return `<div class="step step-note" style="border-color:var(--amber);background:var(--amber-soft);color:var(--ink)"><span class="step-icon">⏳</span><div class="step-text">${escHtml(ev.text || '')}</div></div>`;
+  }
+
+  if (kind === 'command') {
+    const cmd = ev.cmd || ev.command || '';
+    const exitCode = ev.exit_code;
+    const isErr = typeof exitCode === 'number' && exitCode !== 0;
+    const isRun = ev.status === 'running' || (exitCode == null && !ev.output);
+    const pillCls = isRun ? 'st-run' : isErr ? 'st-err' : 'st-ok';
+    const pillTxt = isRun ? '运行中' : isErr ? `exit ${exitCode}` : 'ok';
+    const outHtml = renderCommandOutput(ev.output || '');
+    const truncBtn = ev.truncated
+      ? `<button class="expand-full-btn" type="button" data-sid="${escHtml(sid)}" data-tid="${escHtml(tid)}">查看完整输出</button>`
+      : '';
+    return `
+      <details class="step-box" data-dkey="${escHtml(drawerKey)}"${isOpenAttr}>
+        <summary>
+          <span class="step-icon">$</span>
+          <span class="cmd-preview" title="${escHtml(cmd)}">${highlightCommand(cmd)}</span>
+          <span class="step-pill ${pillCls}">${pillTxt}</span>
+        </summary>
+        ${outHtml}
+        ${truncBtn}
+      </details>`;
+  }
+
+  if (kind === 'file_change') {
+    const changes: FileChange[] =
+      ev.changes && ev.changes.length
+        ? ev.changes
+        : ev.path
+          ? [{ path: ev.path, kind: ev.change_kind || 'update', diff: ev.diff, truncated: ev.truncated }]
+          : [];
+    return changes
+      .map((ch, cIdx) => {
+        const fKey = `${drawerKey}:f:${cIdx}`;
+        const fOpen = openDrawers.has(fKey) ? ' open' : '';
+        const k = (ch.kind || ch.change_kind || 'update').toLowerCase();
+        const kCls = k.includes('add') || k.includes('create') ? 'k-add' : k.includes('del') ? 'k-del' : 'k-upd';
+        const kLbl = k.includes('add') || k.includes('create') ? '新增' : k.includes('del') ? '删除' : '修改';
+        const truncBtn = ch.truncated
+          ? `<button class="expand-full-btn" type="button" data-sid="${escHtml(sid)}" data-tid="${escHtml(tid)}">查看完整 Diff</button>`
+          : '';
+        return `
+          <details class="step-box" data-dkey="${escHtml(fKey)}"${fOpen}>
+            <summary>
+              <span class="file-kind ${kCls}">${kLbl}</span>
+              <span class="file-name" title="${escHtml(ch.path)}">${escHtml(ch.path)}</span>
+              <span class="diff-hint">查看 diff</span>
+            </summary>
+            <div class="diff-view">${renderHighlightedDiff(ch.diff || '')}</div>
+            ${truncBtn}
+          </details>`;
+      })
+      .join('');
+  }
+
+  return '';
+}
+
+function renderChat(sess: SessionItem | null): void {
+  if (!chatFeed) return;
+  if (!sess) {
+    chatFeed.innerHTML = `
       <div class="empty-chat">
         <div class="empty-emblem">✦</div>
-        <div class="empty-title">还没有派发任务给 Codex</div>
-        <div class="empty-sub">当 Antigravity 给 Codex 派单时，这里会以双人对话形式实时呈现指令、执行过程与回复。</div>
+        <div class="empty-title">antigravity × codex</div>
+        <div class="empty-sub">从左侧选择对话，或在 Antigravity 中派发工科任务自动接入实时监控。</div>
       </div>`;
     return;
   }
 
-  const latest = sess.turns[sess.turns.length - 1];
-  const dispatchId = pinnedTarget?.dispatchId;
-  const activeTurn = focusedTurn || (pinned === sess ? findPinnedTurn(sess, dispatchId) : undefined) || latest;
-  const tok = latest?.tokens;
-  const cachedPct = tok && tok.input ? Math.round((tok.cached / tok.input) * 100) : 0;
-
-  if (metaEl) {
-    const dirLabel = sess.direction === 'codex_local' ? 'Codex 本地对话' : 'Antigravity → Codex';
-    const isBound = state.active_thread?.session_id === sess.session_id;
-    const subBits = [
-      dirLabel,
-      `${sess.model}${sess.effort ? ' · ' + sess.effort : ''}`,
-      `${sess.turns.length} 轮`,
-    ];
-    if (tok && tok.total) {
-      subBits.push(`${fmtCompactTok(tok.total)} tokens · ${cachedPct}% 缓存`);
-    }
-    metaEl.innerHTML = `
-      <div class="thread-title-group" title="${esc(sess.cwd)}">
-        <div class="thread-title-row">
-          <span class="thread-name">${esc(sess.project)} · ${esc(sessionDisplayTitle(sess))}</span>
-          ${sess.status === 'running' ? '<span class="header-run-dot" title="执行中"></span><button id="stop-task-btn" class="stop-task-btn" type="button">停止任务</button>' : ''}
-          ${
-            isBound
-              ? '<button id="unbind-thread-btn" class="bind-pill" type="button" title="点击解除当前对话绑定">已绑定为当前任务对话 · 解除</button>'
-              : '<button id="bind-thread-btn" class="bind-pill is-unbound" type="button" title="点击将该对话设为 Antigravity 当前任务对话">设为当前任务对话</button>'
-          }
-        </div>
-        <div class="thread-sub">${esc(subBits.join('  ·  '))}</div>
+  const turns = sess.turns || [];
+  if (!turns.length) {
+    chatFeed.innerHTML = `
+      <div class="empty-chat">
+        <div class="empty-emblem">✦</div>
+        <div class="empty-title">${escHtml(sessionTitle(sess))}</div>
+        <div class="empty-sub">暂无执行记录，等待派单开始…</div>
       </div>`;
-    const stopBtn = document.getElementById('stop-task-btn');
-    if (stopBtn) {
-      stopBtn.onclick = () => void callPluginTool('stop_codex_task', { session_id: sess.session_id, reason: '停止工作' });
-    }
-    const unbindBtn = document.getElementById('unbind-thread-btn');
-    if (unbindBtn) {
-      unbindBtn.onclick = () => void bindActiveThread('');
-    }
-    const bindBtn = document.getElementById('bind-thread-btn');
-    if (bindBtn) {
-      bindBtn.onclick = () => void bindActiveThread(sess.session_id, sess);
-    }
+    return;
   }
 
-  const blocks = sess.turns
-    .map((t, idx) => {
-      const tKey = `${sess.session_id}:${t.turn_id}`;
-      const isRun = t.status === 'running';
+  const wasAtBottom = chatScroll ? chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 64 : false;
+  const sid = sess.session_id;
 
-      // Fixed speaker positions: Codex is ALWAYS on the LEFT, Antigravity is ALWAYS on the RIGHT
-      const dispatcherName = 'Antigravity';
-      const dispatcherAvatar = GEMINI_SVG;
-      const dispatcherAvatarCls = 'avatar-ag';
-      const dispatcherOnLeft = false;
+  const html = turns
+    .map((rawTurn, idx) => {
+      const cacheKey = `${sid}:${rawTurn.turn_id}`;
+      const t = fullTurnsCache.get(cacheKey) || rawTurn;
+      const roundNo = idx + 1;
+      const isRunning = t.status === 'running';
+      const isRateLimited = t.status === 'rate_limited';
+      const isStopped = t.status === 'stopped' || t.status === 'aborted';
+      const isAg = sess.direction === 'ag_to_codex';
 
-      const executorName = 'Codex';
-      const executorAvatar = OPENAI_SVG;
-      const executorAvatarCls = 'avatar-cx';
-      const executorOnRight = false;
-
-      // --- 1. Dispatcher bubble (left if Codex, right if Antigravity) ---
-      const promptLines = (t.prompt || '').trim().split('\n');
-      const isLongPrompt = promptLines.length > 7 || (t.prompt || '').length > 420;
-      const previewText = isLongPrompt ? promptLines.slice(0, 6).join('\n') : t.prompt;
-      const pKey = `${tKey}:fullprompt`;
-      const promptOpen = expandedKeys.has(pKey);
-
-      const dispatchSpeaker = dispatcherOnLeft
-        ? `<div class="speaker-line">
-             <span class="avatar ${dispatcherAvatarCls}" title="${dispatcherName}">${dispatcherAvatar}</span>
-             <span class="speaker-name">${dispatcherName}</span>
-             ${t.dispatcher_model ? `<span class="model-tag">${esc(t.dispatcher_model)}</span>` : ''}
-             <span class="round-tag">第 ${idx + 1} 轮派单</span>
-             <span class="speaker-time">${esc(fmtClock(t.started_fmt))}</span>
-           </div>`
-        : `<div class="speaker-line right">
-             <span class="speaker-time">${esc(fmtClock(t.started_fmt))}</span>
-             <span class="round-tag">第 ${idx + 1} 轮派单</span>
-             ${t.dispatcher_model ? `<span class="model-tag">${esc(t.dispatcher_model)}</span>` : ''}
-             <span class="speaker-name">${dispatcherName}</span>
-             <span class="avatar ${dispatcherAvatarCls}" title="${dispatcherName}">${dispatcherAvatar}</span>
-           </div>`;
-
-      const agBubble = `
-        <div class="msg-row ${dispatcherOnLeft ? 'from-left' : 'from-right'}">
-          <div class="msg-col ${dispatcherOnLeft ? 'left-dispatch-col' : 'ag-col'}">
-            ${dispatchSpeaker}
-            <div class="bubble-dispatch ${dispatcherOnLeft ? 'bubble-left' : 'bubble-right'}">
-              ${
-                isLongPrompt
-                  ? `<div class="rich-body">${formatRichText(previewText)}</div>
-                     <details class="more-prompt" data-key="${esc(pKey)}" ${promptOpen ? 'open' : ''}>
-                       <summary>${promptOpen ? '收起完整派单内容' : `展开完整派单内容（共 ${promptLines.length} 行）`}</summary>
-                       <pre class="prompt-full">${esc(t.prompt)}</pre>
-                     </details>`
-                  : `<div class="rich-body">${formatRichText(t.prompt || '(等待指令)')}</div>`
-              }
-            </div>
-          </div>
-        </div>`;
-
-      // --- 2. Codex (left-side Claude-style editorial response + collapsible execution drawer) ---
-      const traceKey = `${tKey}:trace`;
-      // Default open while running, cleanly collapsed when completed (unless user explicitly toggled)
-      const traceOpen = userToggledTraces.has(traceKey) ? Boolean(userToggledTraces.get(traceKey)) : isRun;
-
-      const durHtml =
-        isRun && t.started_ms
-          ? `<span class="live-timer" data-start="${t.started_ms}">${fmtDur((Date.now() - t.started_ms) / 1000)}</span>`
-          : fmtDur(t.duration_s);
-
-      // Deduplicate touched files client-side as well (preserve 'add' over subsequent 'update')
-      const dedupFiles: FileSummary[] = [];
-      for (const f of t.files || []) {
-        const prev = dedupFiles.find((x) => x.path.toLowerCase() === f.path.toLowerCase());
-        if (!prev) dedupFiles.push({ ...f });
-        else if (f.kind === 'delete') prev.kind = 'delete';
-        else if (prev.kind !== 'add') prev.kind = f.kind;
+      const promptText = t.prompt || '';
+      const promptLines = promptText.split('\n');
+      let promptHtml = '';
+      if (promptLines.length > 8 || promptText.length > 480) {
+        const preview = promptLines.slice(0, 6).join('\n').slice(0, 380);
+        promptHtml = `
+          <div class="rich-body">${renderMarkdown(preview)}</div>
+          <details class="more-prompt">
+            <summary>展开完整派单内容（共 ${promptLines.length} 行）</summary>
+            <pre class="prompt-full">${escHtml(promptText)}</pre>
+          </details>`;
+      } else {
+        promptHtml = `<div class="rich-body">${renderMarkdown(promptText)}</div>`;
       }
 
-      const terminalBadge = t.status === 'failed'
-        ? '<span class="step-pill st-err">执行失败</span>'
-        : t.status === 'aborted'
-          ? '<span class="step-pill st-run">已中止</span>'
-          : '';
-      const summaryBits = [terminalBadge || (isRun ? '正在执行' : '已完成执行')];
-      if (t.cmd_count > 0) summaryBits.push(`${t.cmd_count} 条命令`);
-      if (dedupFiles.length > 0) summaryBits.push(`${dedupFiles.length} 个文件`);
-      if (durHtml) summaryBits.push(durHtml);
+      const events = t.events || [];
+      const traceKey = `${sid}:${t.turn_id}:trace`;
+      const traceOpen = isRunning || openDrawers.has(traceKey) ? ' open' : '';
+      const statusBadge = isRunning
+        ? '<span class="live-chip"><span class="pulse-dot"></span>执行中</span>'
+        : isRateLimited
+          ? '<span class="step-pill st-run">额度已达上限</span>'
+          : isStopped
+            ? '<span class="step-pill st-err">已中止</span>'
+            : '<span class="step-pill st-ok">已完成</span>';
 
-      const stepsHtml = (t.events || [])
-        .map((ev, eIdx) => {
-          const eKey = `${tKey}:ev:${eIdx}`;
-          if (ev.kind === 'commentary') {
-            return `
-              <div class="step step-note">
-                <span class="step-icon">💭</span>
-                <div class="step-text">${formatRichText(ev.text)}</div>
-              </div>`;
-          }
-          if (ev.kind === 'command') {
-            const ok = ev.exit_code === 0;
-            const stCls = ev.exit_code == null ? 'st-run' : ok ? 'st-ok' : 'st-err';
-            const stText = ev.exit_code == null ? '运行中' : ok ? '通过' : `退出 ${ev.exit_code}`;
-            return `
-              <div class="step">
-                <details class="step-box" data-key="${esc(eKey)}" ${expandedKeys.has(eKey) ? 'open' : ''}>
-                  <summary>
-                    <span class="step-icon mono">$</span>
-                    <span class="cmd-preview">${esc(ev.cmd)}</span>
-                    <span class="step-pill ${stCls}">${stText}${ev.duration_s != null ? ' · ' + ev.duration_s + 's' : ''}</span>
-                  </summary>
-                  <pre class="step-out">${esc(ev.output || '(无终端输出)')}</pre>
-                </details>
-              </div>`;
-          }
-          if (ev.kind === 'file_change') {
-            return (ev.changes || [])
-              .map((ch, cIdx) => {
-                const cKey = `${eKey}:f:${cIdx}`;
-                const kLabel = ch.kind === 'add' ? '新建' : ch.kind === 'delete' ? '删除' : '修改';
-                const kCls = ch.kind === 'add' ? 'k-add' : ch.kind === 'delete' ? 'k-del' : 'k-upd';
-                return `
-                  <div class="step">
-                    <details class="step-box" data-key="${esc(cKey)}" ${expandedKeys.has(cKey) ? 'open' : ''}>
-                      <summary>
-                        <span class="file-kind ${kCls}">${kLabel}</span>
-                        <span class="file-name">${esc(relPath(ch.path, sess.cwd))}</span>
-                        <span class="diff-hint">查看变更 ▾</span>
-                      </summary>
-                      <div class="diff-view">${renderDiff(ch.diff)}</div>
-                    </details>
-                  </div>`;
-              })
-              .join('');
-          }
-          return '';
-        })
-        .join('');
+      const traceSummaryParts = [
+        t.cmd_count ? `${t.cmd_count} 条命令` : '',
+        t.files?.length ? `${t.files.length} 个文件` : '',
+        fmtDuration(t.duration_s),
+      ].filter(Boolean);
 
-      const fileChipsHtml =
-        dedupFiles.length > 0
-          ? `<div class="touched-row">
-              ${dedupFiles
-                .map((f) => {
-                  const kLabel = f.kind === 'add' ? '+' : f.kind === 'delete' ? '−' : '~';
-                  const kCls = f.kind === 'add' ? 'k-add' : f.kind === 'delete' ? 'k-del' : 'k-upd';
-                  return `<span class="touched-chip"><span class="chip-mark ${kCls}">${kLabel}</span><span>${esc(relPath(f.path, sess.cwd))}</span></span>`;
-                })
-                .join('')}
-            </div>`
+      const traceHtml =
+        events.length || isRunning || t.cmd_count
+          ? `
+            <details class="trace-drawer${isRunning ? ' is-running' : ''}" data-dkey="${escHtml(traceKey)}"${traceOpen}>
+              <summary class="trace-summary">
+                <span class="trace-icon">${isRunning ? '<span class="spinner"></span>' : '✦'}</span>
+                <span class="trace-label">${statusBadge}${traceSummaryParts.length ? ' · ' + escHtml(traceSummaryParts.join(' · ')) : ''}</span>
+                <span class="trace-chevron">▾</span>
+              </summary>
+              <div class="trace-body">
+                ${events.map((ev, eIdx) => renderTraceEvent(ev, sid, t.turn_id, eIdx)).join('')}
+                ${isRunning && !events.length ? '<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>Codex 正在思考与规划…</span></div>' : ''}
+              </div>
+            </details>`
           : '';
 
-      const latestCommentary = [...(t.events || [])].reverse().find((e) => e.kind === 'commentary') as
-        | { kind: 'commentary'; text: string }
-        | undefined;
+      const errCard =
+        t.error_message && (isRateLimited || isStopped || t.status === 'error')
+          ? `<div class="reply-card" style="border-color:var(--amber);background:var(--amber-soft);font-size:12.5px">⏳ ${escHtml(t.error_message)}</div>`
+          : '';
 
-      const execSpeaker = executorOnRight
-        ? `<div class="speaker-line right">
-             ${isRun ? '<span class="live-chip"><span class="pulse-dot"></span>执行中</span>' : ''}
-             <span class="model-tag">${esc(t.model || sess.model)}${t.effort ? ' · ' + esc(t.effort) : ''}</span>
-             <span class="speaker-name">${executorName}</span>
-             <span class="avatar ${executorAvatarCls}" title="${executorName}">${executorAvatar}</span>
-           </div>`
-        : `<div class="speaker-line">
-             <span class="avatar ${executorAvatarCls}" title="${executorName}">${executorAvatar}</span>
-             <span class="speaker-name">${executorName}</span>
-             <span class="model-tag">${esc(t.model || sess.model)}${t.effort ? ' · ' + esc(t.effort) : ''}</span>
-             ${isRun ? '<span class="live-chip"><span class="pulse-dot"></span>执行中</span>' : ''}
-           </div>`;
+      const touchedFiles = (t.files || []).slice(0, 12);
+      const touchedHtml = touchedFiles.length
+        ? `<div class="touched-row">${touchedFiles
+            .map((f) => {
+              const k = (f.kind || '').toLowerCase();
+              const mark = k.includes('add') ? '+' : k.includes('del') ? '-' : '~';
+              return `<span class="touched-chip"><span class="chip-mark">${mark}</span>${escHtml(f.path)}</span>`;
+            })
+            .join('')}</div>`
+        : '';
 
-      const codexBubble = `
-        <div class="msg-row ${executorOnRight ? 'from-right' : 'from-left'}">
-          <div class="msg-col ${executorOnRight ? 'exec-right-col' : 'codex-col'}">
-            ${execSpeaker}
+      const answerHtml = t.final_message
+        ? `<div class="reply-card"><div class="rich-body">${renderMarkdown(t.final_message)}</div>${touchedHtml}</div>`
+        : '';
 
-            <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
-              ${
-                (t.events && t.events.length > 0) || isRun
-                  ? `<details class="trace-drawer ${isRun ? 'is-running' : ''}" data-key="${esc(traceKey)}" ${traceOpen ? 'open' : ''}>
-                      <summary class="trace-summary">
-                        <span class="trace-icon">${isRun ? '<span class="spinner"></span>' : '✦'}</span>
-                        <span class="trace-label">${summaryBits.join(' · ')}</span>
-                        <span class="trace-chevron">▾</span>
-                      </summary>
-                      <div class="trace-body">
-                        ${stepsHtml || '<div class="step-wait">正在等待返回第一步动作...</div>'}
-                      </div>
-                    </details>`
-                  : terminalBadge
-              }
+      const perTurnStop = isRunning
+        ? `<button class="stop-task-btn stop-turn-btn" type="button" data-sid="${escHtml(sid)}" data-did="${escHtml(t.dispatch_id || (sess.dispatch_ids || [])[0] || '')}">中止本单</button>`
+        : '';
 
-              ${
-                isRun && latestCommentary
-                  ? `<div class="live-whisper">${esc(latestCommentary.text)}</div>`
-                  : ''
-              }
+      return `
+        <div class="round-pair">
+          <div class="msg-row from-right">
+            <div class="msg-col ag-col">
+              <div class="speaker-line right">
+                ${t.started_fmt ? `<span class="speaker-time">${escHtml(fmtShortTime(t.started_fmt))}</span>` : ''}
+                <span class="round-tag">第${roundNo}轮${isAg ? '派单' : '对话'}</span>
+                <span class="speaker-name">${isAg ? 'Antigravity' : 'User'}</span>
+                <span class="avatar">${isAg ? GEMINI_SVG : '👤'}</span>
+              </div>
+              <div class="bubble-dispatch">${promptHtml}</div>
+            </div>
+          </div>
 
-              ${
-                t.final_message
-                  ? `<div class="reply-card ${executorOnRight ? 'reply-right' : 'reply-left'}">
-                      <div class="rich-body">${formatRichText(t.final_message)}</div>
-                      ${fileChipsHtml}
-                    </div>`
-                  : isRun
-                    ? `<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>${executorName} 正在整理执行结果...</span></div>`
-                    : fileChipsHtml
-              }
+          <div class="msg-row from-left">
+            <div class="msg-col codex-col">
+              <div class="speaker-line">
+                <span class="avatar">${CODEX_SVG}</span>
+                <span class="speaker-name">Codex</span>
+                <span class="model-tag">${escHtml(fmtModelName(t.model || sess.model))}${t.effort || sess.effort ? ' · ' + escHtml(t.effort || sess.effort || '') : ''}</span>
+                ${perTurnStop}
+              </div>
+              <div class="exec-content">
+                ${traceHtml}
+                ${errCard}
+                ${answerHtml}
+              </div>
             </div>
           </div>
         </div>`;
-
-      return `<div class="round-pair">${agBubble}${codexBubble}</div>`;
     })
     .join('');
 
-  feedEl.innerHTML = blocks;
+  chatFeed.innerHTML = html;
 
-  // Scroll gently to bottom when a new turn arrives or while running in autoFollow
-  const turnKey = `${sess.session_id}:${activeTurn?.turn_id || ''}:${activeTurn?.events?.length || 0}:${activeTurn?.status || ''}`;
-  if (autoFollow && turnKey !== lastSessionTurnKey) {
-    lastSessionTurnKey = turnKey;
-    const scroller = document.getElementById('chat-scroll');
-    if (scroller) {
-      if (activeTurn && activeTurn !== latest) {
-        feedEl.children.item(sess.turns.indexOf(activeTurn))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      } else {
-        scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
-      }
-    }
+  const newSessKey = `${sid}:${turns.length}`;
+  if (chatScroll && (autoFollow || wasAtBottom || newSessKey !== lastRenderedSessionKey)) {
+    chatScroll.scrollTop = chatScroll.scrollHeight;
+  }
+  lastRenderedSessionKey = newSessKey;
+}
+
+// ---------- Native GPT-style Bottom-Right Dock ----------
+
+function getAllowedEffortsForModel(modelSlug: string, state: MonitorState): string[] {
+  const plan = (state.plan_type || state.rate_limits?.plan_type || '').toLowerCase();
+  const isPro = plan === 'pro' || plan === 'enterprise' || plan === 'team';
+  const defaultStops = isPro ? ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] : ['low', 'medium', 'high', 'xhigh', 'ultra'];
+  const models = state.available_models || [];
+  const found = models.find((m) => m.slug === modelSlug);
+  let list = found?.efforts && found.efforts.length >= 2 ? [...found.efforts] : defaultStops;
+  if (!isPro) {
+    list = list.filter((e) => e.toLowerCase() !== 'max');
+  }
+  return list.length ? list : defaultStops;
+}
+
+function syncModelDockFromState(state: MonitorState): void {
+  const mc = state.model_config;
+  if (!mc) return;
+  if (!isSliderDragging) {
+    draftModel = mc.model || '';
+    draftEffort = mc.effort || 'medium';
+    draftFast = Boolean(mc.fast_mode);
+    draftPolicy = mc.model_policy === 'inherit_only' ? 'inherit_only' : 'allow_override';
+  }
+  renderModelDock(state);
+}
+
+function renderModelDock(state?: MonitorState): void {
+  const st = state || currentState;
+  const defaultSlug = st.available_models?.[0]?.slug || '';
+  const effModel = draftModel || defaultSlug;
+  const efforts = getAllowedEffortsForModel(effModel, st);
+  let idx = efforts.findIndex((e) => e.toLowerCase() === (draftEffort || 'medium').toLowerCase());
+  if (idx < 0) idx = Math.min(1, efforts.length - 1);
+  const activeEff = efforts[idx] || 'medium';
+
+  if (dockPillModel) dockPillModel.textContent = fmtModelFull(effModel);
+  if (dockPillEffort) dockPillEffort.textContent = effortLabel(activeEff);
+  if (modelDockPill) {
+    modelDockPill.classList.toggle('is-fast', draftFast);
+    modelDockPill.setAttribute('aria-expanded', dockOpen ? 'true' : 'false');
+  }
+  if (effortBigLabel) effortBigLabel.textContent = effortLabel(activeEff);
+  if (popModelName) popModelName.textContent = fmtModelFull(effModel);
+
+  // Fast mode button (strictly manual)
+  if (fastModeBtn) {
+    fastModeBtn.classList.toggle('is-on', draftFast);
+    fastModeBtn.setAttribute('aria-pressed', draftFast ? 'true' : 'false');
+  }
+  if (fastTipTitle) {
+    fastTipTitle.textContent = draftFast ? '1.5 倍速度（已开启）' : '1.5 倍速度（关闭）';
+  }
+
+  // Policy lock button
+  if (mpPolicyBtn) {
+    const locked = draftPolicy === 'inherit_only';
+    mpPolicyBtn.classList.toggle('is-locked', locked);
+    mpPolicyBtn.textContent = locked ? '强制继承面板' : '允许按单指定';
+    mpPolicyBtn.title = locked
+      ? '已锁定：run-codex.ps1 将忽略脚本入参，强制使用面板模型与推理强度'
+      : '默认：允许派单脚本按任务覆盖模型与推理强度';
+  }
+
+  // Effort slider geometry
+  const n = efforts.length;
+  const pct = n <= 1 ? 0 : (idx / (n - 1)) * 100;
+  const leftExpr = `calc(15px + (100% - 30px) * ${pct / 100})`;
+  const fillExpr = `calc(30px + (100% - 30px) * ${pct / 100})`;
+  if (effortSliderThumb) effortSliderThumb.style.left = leftExpr;
+  if (effortSliderFill) effortSliderFill.style.width = fillExpr;
+  if (effortSliderDots) {
+    effortSliderDots.innerHTML = efforts
+      .map((_e, i) => `<span class="effort-dot${i < idx ? ' is-passed' : ''}"></span>`)
+      .join('');
+  }
+
+  // Model list
+  if (modelPicker) {
+    const models = st.available_models || [];
+    const chkSvg = `<svg class="model-opt-chk" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>`;
+    const defaultOpt = `
+      <button class="model-opt${!draftModel ? ' is-active' : ''}" type="button" data-model="">
+        <span class="model-opt-main"><span>默认</span><span class="model-opt-sub">推荐模型集</span></span>
+        ${!draftModel ? chkSvg : ''}
+      </button>`;
+    const listHtml = models
+      .map((m) => {
+        const active = draftModel === m.slug;
+        return `
+          <button class="model-opt${active ? ' is-active' : ''}" type="button" data-model="${escHtml(m.slug)}">
+            <span class="model-opt-main"><span>${escHtml(fmtModelFull(m.slug))}</span></span>
+            ${active ? chkSvg : ''}
+          </button>`;
+      })
+      .join('');
+    modelPicker.innerHTML = defaultOpt + listHtml;
+  }
+
+  if (modelDock) {
+    modelDock.classList.toggle('is-open', dockOpen);
+    modelDock.classList.toggle('show-models', dockOpen && dockShowModels);
   }
 }
 
-function isDashboardState(value: unknown): value is DashboardState {
-  if (!value || typeof value !== 'object') return false;
-  const data = value as DashboardState;
-  if (data.changed === false) return typeof data.fingerprint === 'string' && !!data.fingerprint;
-  if ([data.fingerprint, data.focus_session_id, data.focus_dispatch_id].some((id) => id !== undefined && typeof id !== 'string')) return false;
-  return Array.isArray(data.sessions) && data.sessions.every((session) =>
-    session && typeof session.session_id === 'string' && Array.isArray(session.turns)
-    && (session.dispatch_ids === undefined || (Array.isArray(session.dispatch_ids) && session.dispatch_ids.every((id) => typeof id === 'string')))
-    && session.turns.every((turn) => turn && typeof turn.turn_id === 'string' && typeof turn.status === 'string'
-      && typeof turn.prompt === 'string' && typeof turn.final_message === 'string'
-      && Array.isArray(turn.files) && turn.files.every((file) => file && typeof file.path === 'string')
-      && Array.isArray(turn.events) && turn.events.every((event) => event && typeof event.kind === 'string'
-        && (event.kind !== 'commentary' || typeof event.text === 'string')
-        && (event.kind !== 'file_change' || (Array.isArray(event.changes) && event.changes.every((change) =>
-          change && typeof change.path === 'string' && typeof change.diff === 'string'))))));
-}
-
-function applyIncoming(next: DashboardState): void {
-  if (next.fingerprint) lastFingerprint = next.fingerprint;
-  if (next.changed === false) return;
-  state = next;
-  const explicitFocus = !!(next.focus_session_id || next.focus_dispatch_id);
-  if (explicitFocus) {
-    pinnedTarget = { sessionId: next.focus_session_id, dispatchId: next.focus_dispatch_id };
-    pinResolved = false;
-    runningAtPinRelease = null;
-  }
-  const sessions = next.sessions || [];
-  const pinned = findPinnedSession(sessions);
-  let focusedTurn: Turn | undefined;
-  if (pinned && pinnedTarget) {
-    const dispatchId = pinnedTarget.dispatchId;
-    const exact = !dispatchId || matchesDispatch(pinned, dispatchId);
-    if ((explicitFocus || (exact && !pinResolved)) && !matchesSearch(pinned)) {
-      searchQuery = '';
-      const search = document.getElementById('side-search') as HTMLInputElement | null;
-      if (search) search.value = '';
-    }
-    if (exact) pinResolved = true;
-    const targetTurn = findPinnedTurn(pinned, dispatchId);
-    if (targetTurn && ['completed', 'failed', 'aborted'].includes(targetTurn.status)) {
-      selectedSid = pinned.session_id;
-      if (matchesSearch(pinned)) focusedTurn = targetTurn;
-      pinnedTarget = null;
-      runningAtPinRelease = new Set(sessions.filter((s) => s.status === 'running').map(runningKey));
-    }
-  }
-  render(focusedTurn);
-}
-
-async function pollNow(): Promise<void> {
-  const epoch = stateEpoch;
-  if (pollInFlight === epoch) return;
-  pollInFlight = epoch;
+async function commitModelConfig(): Promise<void> {
   try {
-    let data: unknown;
-    if (isWebMode) {
-      const resp = await fetch('/api/state', { cache: 'no-store' });
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      data = await resp.json();
-    } else if (app) {
-      const res = await app.callServerTool({
-        name: 'get_codex_state',
-        arguments: {
-          last_fingerprint: lastFingerprint,
-          limit: 15,
-          session_id: pinnedTarget?.sessionId || selectedSid || '',
-          dispatch_id: pinnedTarget?.dispatchId || '',
-        },
-      });
-      if (res.isError) throw new Error('Tool error');
-      data = res.structuredContent;
-    }
-    if (epoch !== stateEpoch) return;
-    if (!isDashboardState(data)) throw new Error('Invalid dashboard state');
-    applyIncoming(data);
-    setLiveBadge(true, '实时同步');
-  } catch {
-    if (epoch === stateEpoch) setLiveBadge(false, '重连中');
-  } finally {
-    if (pollInFlight === epoch) pollInFlight = null;
+    const res = await callPluginTool<MonitorState>('set_codex_model', {
+      model: draftModel,
+      effort: draftEffort,
+      fast_mode: draftFast,
+      model_policy: draftPolicy,
+    });
+    if (res && res.sessions) renderAll(res);
+    else await pollNow(true);
+  } catch (err) {
+    console.error('set_codex_model failed:', err);
   }
 }
 
-function syncFollowUi(): void {
-  const btn = document.getElementById('follow-btn');
-  if (!btn) return;
-  btn.classList.toggle('is-on', autoFollow);
-  btn.setAttribute('aria-pressed', String(autoFollow));
+// ---------- Modal Dialog ----------
+
+function openModal(
+  title: string,
+  bodyHtml: string,
+  okText = '确定',
+  showCancel = true,
+): Promise<Record<string, string> | null> {
+  if (!actionModal || !modalTitle || !modalBody || !modalOk || !modalCancel) {
+    return Promise.resolve(null);
+  }
+  modalTitle.textContent = title;
+  modalBody.innerHTML = bodyHtml;
+  modalOk.textContent = okText;
+  modalCancel.style.display = showCancel ? '' : 'none';
+  actionModal.classList.add('open');
+  const firstInput = modalBody.querySelector('input') as HTMLInputElement | null;
+  if (firstInput) setTimeout(() => firstInput.focus(), 30);
+  return new Promise((resolve) => {
+    modalResolve = resolve;
+  });
 }
 
-function wireControls(): void {
-  const followBtn = document.getElementById('follow-btn');
-  if (followBtn) {
-    syncFollowUi();
-    followBtn.onclick = () => {
-      pinnedTarget = null;
-      runningAtPinRelease = null;
-      autoFollow = !autoFollow;
-      syncFollowUi();
-      render();
-    };
-  }
-  const sessSel = document.getElementById('sess-select') as HTMLSelectElement | null;
-  if (sessSel) {
-    sessSel.onchange = () => selectSession(sessSel.value || null);
-  }
-  const searchEl = document.getElementById('side-search') as HTMLInputElement | null;
-  if (searchEl) {
-    searchEl.oninput = () => {
-      searchQuery = searchEl.value;
-      render();
-    };
-  }
-  const mSel = document.getElementById('model-select') as HTMLSelectElement | null;
-  const eSel = document.getElementById('effort-select') as HTMLSelectElement | null;
-  const saveModelCfg = (sourceChanged: 'model' | 'effort') => {
-    const model = mSel?.value || '';
-    let effort = eSel?.value || '';
-    const models = state.available_models || [];
-    const activeM = models.find((m) => m.slug === model);
-    if (sourceChanged === 'model' && activeM && effort && !activeM.efforts.includes(effort)) {
-      effort = '';
-    }
-    state.model_config = { model, effort };
-    lastModelBarKey = '';
-    if (document.activeElement === mSel) (mSel as HTMLElement).blur();
-    if (document.activeElement === eSel) (eSel as HTMLElement).blur();
-    renderModelBar();
-    void callPluginTool('set_codex_model', { model, effort, session_id: selectedSid || '' });
-    if (app) {
-      void app.updateModelContext({
-        content: [{ type: 'text', text: `用户在 Codex Monitor 中手动切换了默认模型：${model || '自动'}（推理等级：${effort || '自动'}）。若用户未在聊天命令中显式指定其他模型，请不要传 -Model/-Effort 覆盖该设置。` }],
-      }).catch(() => {});
-    }
-  };
-  if (mSel) mSel.onchange = () => saveModelCfg('model');
-  if (eSel) eSel.onchange = () => saveModelCfg('effort');
+function closeModal(result: Record<string, string> | null): void {
+  if (actionModal) actionModal.classList.remove('open');
+  const r = modalResolve;
+  modalResolve = null;
+  if (r) r(result);
+}
 
-  const newProjBtn = document.getElementById('new-proj-btn');
-  if (newProjBtn) {
-    newProjBtn.onclick = () => {
-      showModal('新建 Codex 项目', [
-        { id: 'name', label: '项目名称', placeholder: '例如：我的新项目' },
-        { id: 'root', label: '本地文件夹路径（留空则自动在桌面创建）', placeholder: '例如：E:\\Star-CCM+automation' },
-      ], (v) => {
-        if (!v.name && !v.root) {
-          showModal('提示', [], () => {}, '请至少填写项目名称或文件夹路径');
-          return;
-        }
-        void callPluginTool('manage_codex_project', { action: 'create', name: v.name, root_path: v.root });
-      });
-    };
-  }
-  const newThreadBtn = document.getElementById('new-thread-btn');
-  if (newThreadBtn) {
-    newThreadBtn.onclick = () => {
-      const cur = (state.sessions || []).find((s) => s.session_id === selectedSid);
-      const pid = cur?.project_id && cur.project_id !== '__projectless__' ? cur.project_id : '';
-      showModal('新建 Codex 对话', [
-        { id: 'title', label: '对话标题', placeholder: '例如：新任务讨论' },
-      ], (v) => {
-        void callPluginTool('manage_codex_thread', { action: 'create', project_id: pid, cwd: cur?.cwd || '', title: v.title || '新对话' });
-      });
-    };
-  }
+modalCancel?.addEventListener('click', () => closeModal(null));
+modalOk?.addEventListener('click', () => {
+  const vals: Record<string, string> = {};
+  modalBody?.querySelectorAll('input').forEach((inp) => {
+    const el = inp as HTMLInputElement;
+    if (el.name) vals[el.name] = el.value.trim();
+  });
+  closeModal(vals);
+});
+actionModal?.addEventListener('click', (e) => {
+  if (e.target === actionModal) closeModal(null);
+});
 
-  const refreshBtn = document.getElementById('refresh-btn');
-  if (refreshBtn) {
-    refreshBtn.onclick = () => {
-      refreshBtn.classList.add('spinning');
-      setTimeout(() => refreshBtn.classList.remove('spinning'), 520);
-      lastFingerprint = '';
-      void pollNow();
-    };
-  }
-  const themeBtn = document.getElementById('theme-btn');
-  if (themeBtn) {
-    themeBtn.onclick = () => {
-      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-      userPinnedTheme = next;
-      applyTheme(next);
-      try {
-        localStorage.setItem('ag_cx_theme', next);
-      } catch {
-        // Ignore
+// ---------- Update Checker ----------
+
+async function runUpdateCheck(silent = true): Promise<void> {
+  try {
+    const res = await callPluginTool<UpdateCheckResult>('check_update', { force: !silent });
+    updateInfo = res;
+    if (updateBtn && updateBtnText) {
+      if (res.has_update && res.latest_version) {
+        updateBtn.classList.add('has-update');
+        updateBtnText.textContent = `发现 v${res.latest_version}`;
+      } else {
+        updateBtn.classList.remove('has-update');
+        updateBtnText.textContent = '更新';
       }
-    };
+    }
+    if (!silent) {
+      await showUpdateModal();
+    }
+  } catch (err) {
+    if (!silent) {
+      await openModal('检查更新失败', `<div style="font-size:12px;color:var(--crimson)">${escHtml(String(err))}</div>`, '知道了', false);
+    }
   }
 }
 
-if (app) {
-  app.ontoolinput = () => {
-    setLiveBadge(true, '同步中');
-  };
-  app.ontoolresult = (result) => {
-    stateEpoch += 1;
-    if (result.isError || !isDashboardState(result.structuredContent) || result.structuredContent.changed === false) {
-      setLiveBadge(false, '重连中');
-      return;
-    }
-    autoFollow = true;
-    pinnedTarget = null;
-    runningAtPinRelease = null;
-    lastSessionTurnKey = '';
-    lastRunningJumpKey = '';
-    syncFollowUi();
-    applyIncoming(result.structuredContent);
-    setLiveBadge(true, '实时同步');
-  };
-  app.onhostcontextchanged = (ctx) => {
-    if (ctx.theme && !userPinnedTheme) applyTheme(ctx.theme);
-  };
-}
-
-async function boot(): Promise<void> {
-  wireControls();
-  const params = new URLSearchParams(location.search);
-  if (params.get('demo') === '1') {
-    const demo1: Session = {
-      session_id: 'demo-1',
-      cwd: '/workspace/auth-service',
-      project: 'auth-service',
-      model: 'gpt-6.2-sol',
-      dispatcher_model: 'gemini-4-neon-high',
-      effort: 'high',
-      updated_fmt: '2026-11-26 10:15:00',
-      updated_ms: Date.now(),
-      tokens_used: 18320,
-      status: 'completed',
-      turns: [{
-        turn_id: 'demo-1',
-        started_ms: Date.now() - 38000,
-        started_fmt: '2026-11-26 10:14:22',
-        ended_fmt: '2026-11-26 10:15:00',
-        duration_s: 38,
-        status: 'completed',
-        model: 'gpt-6.2-sol',
-        dispatcher_model: 'gemini-4-neon-high',
-        effort: 'high',
-        cwd: '/workspace/auth-service',
-        prompt: 'Refactor token refresh single-flight lock in `src/auth/token_refresh.ts` so concurrent 401 responses share one refresh call, then run `npm test`.',
-        final_message: 'Updated `src/auth/token_refresh.ts` with a shared in-flight promise guard and verified all 12 unit tests pass.',
-        events: [
-          { kind: 'commentary', ts: '10:14', text: 'Inspecting existing token cache and concurrent 401 refresh path.' },
-          {
-            kind: 'file_change',
-            ts: '10:14',
-            changes: [{
-              path: 'src/auth/token_refresh.ts',
-              kind: 'update',
-              diff: '@@ -14,6 +14,11 @@ export async function getValidToken(): Promise<string> {\n-  if (cached && cached.expiresAt > Date.now()) return cached.value;\n-  return await fetchFreshToken();\n+  if (cached && cached.expiresAt > Date.now() + 5000) {\n+    return cached.value;\n+  }\n+  if (!inFlightRefresh) {\n+    inFlightRefresh = fetchFreshToken().finally(() => { inFlightRefresh = null; });\n+  }\n+  return await inFlightRefresh;\n }',
-            }],
-          },
-          {
-            kind: 'command',
-            ts: '10:15',
-            cmd: 'npm test -- tests/token_refresh.test.ts',
-            exit_code: 0,
-            duration_s: 1.8,
-            output: 'PASS tests/token_refresh.test.ts\n  ✓ deduplicates concurrent 401 refresh calls (14 ms)\n  ✓ clears in-flight lock after network failure (6 ms)\nTests: 12 passed, 12 total',
-          },
-        ],
-        files: [{ path: 'src/auth/token_refresh.ts', kind: 'update' }],
-        cmd_count: 1,
-        tokens: { input: 15200, cached: 12400, output: 3120, reasoning: 640, total: 18320 },
-      }],
-    };
-    const demo2: Session = {
-      session_id: 'demo-2',
-      cwd: '/workspace/cache-parser',
-      project: 'cache-parser',
-      model: 'gpt-6.2-sol',
-      dispatcher_model: 'gemini-4-neon-high',
-      effort: 'medium',
-      updated_fmt: '2026-11-26 09:42:10',
-      updated_ms: Date.now() - 1800000,
-      tokens_used: 9640,
-      status: 'completed',
-      turns: [{
-        turn_id: 'demo-2',
-        started_ms: Date.now() - 1824000,
-        started_fmt: '2026-11-26 09:41:46',
-        ended_fmt: '2026-11-26 09:42:10',
-        duration_s: 24,
-        status: 'completed',
-        model: 'gpt-6.2-sol',
-        dispatcher_model: 'gemini-4-neon-high',
-        effort: 'medium',
-        cwd: '/workspace/cache-parser',
-        prompt: 'Add edge-case unit tests for empty WAL snapshots in `tests/test_parser.py`.',
-        final_message: 'Added 4 edge-case tests and confirmed the test suite passes.',
-        events: [],
-        files: [{ path: 'tests/test_parser.py', kind: 'update' }],
-        cmd_count: 1,
-        tokens: { input: 8100, cached: 6480, output: 1540, reasoning: 220, total: 9640 },
-      }],
-    };
-    state = { sessions: [demo1, demo2] };
-    userToggledTraces.set('demo-1:demo-1:trace', true);
-    expandedKeys.add('demo-1:demo-1:ev:1:f:0');
-    expandedKeys.add('demo-1:demo-1:ev:2');
-    applyTheme(params.get('theme') === 'dark' ? 'dark' : 'light');
-    setLiveBadge(true, '演示模式');
-    render();
+async function showUpdateModal(): Promise<void> {
+  const info = updateInfo;
+  if (!info || info.error) {
+    await openModal(
+      '检查更新',
+      `<div style="font-size:12.5px;color:var(--ink-2)">${escHtml(info?.error || '未能获取最新版本信息')}</div>`,
+      '关闭',
+      false,
+    );
     return;
   }
-  render();
-
-  if (isWebMode) {
-    let saved = 'light';
-    try {
-      saved = localStorage.getItem('ag_cx_theme') || 'light';
-    } catch {
-      saved = 'light';
-    }
-    applyTheme(saved);
-    if (!state.sessions || !state.sessions.length) {
-      await pollNow();
-    }
-    setInterval(() => void pollNow(), 800);
-  } else if (app) {
-    await app.connect();
-    const ctx = app.getHostContext();
-    applyTheme(ctx?.theme);
-    await pollNow();
-    setInterval(() => void pollNow(), 800);
+  if (!info.has_update) {
+    await openModal(
+      '已是最新版本',
+      `<div style="font-size:12.5px;color:var(--ink-2)">当前版本：<strong>v${escHtml(info.current_version || '1.4.0')}</strong>，已是最新。</div>`,
+      '好的',
+      false,
+    );
+    return;
   }
-
-  setInterval(() => {
-    document.querySelectorAll<HTMLElement>('.live-timer').forEach((el) => {
-      const start = Number(el.dataset.start);
-      if (start) el.textContent = fmtDur((Date.now() - start) / 1000);
-    });
-  }, 1000);
+  const hasRunning = (currentState.sessions || []).some((s) => s.status === 'running');
+  const body = `
+    <div style="font-size:12.5px;color:var(--ink-2);line-height:1.55">
+      <div>当前版本：<code>v${escHtml(info.current_version)}</code> → 最新版本：<strong>v${escHtml(info.latest_version)}</strong></div>
+      ${info.notes ? `<pre class="prompt-full" style="max-height:180px">${escHtml(info.notes)}</pre>` : ''}
+      ${hasRunning ? '<div style="margin-top:8px;color:var(--crimson)">当前有运行中的 Codex 任务，请先等待完成或中止后再更新。</div>' : ''}
+    </div>`;
+  const ans = await openModal(
+    `发现新版本 v${info.latest_version}`,
+    body,
+    hasRunning ? '知道了' : '立即安装更新',
+    !hasRunning,
+  );
+  if (ans && !hasRunning) {
+    try {
+      const r = await callPluginTool<{ ok?: boolean; message?: string; error?: string }>('install_update', {
+        zip_url: info.zip_url || '',
+      });
+      await openModal(
+        r.ok ? '更新已安装' : '安装失败',
+        `<div style="font-size:12.5px;color:var(--ink-2)">${escHtml(r.message || r.error || '完成，请刷新页面或重启监控服务。')}</div>`,
+        '知道了',
+        false,
+      );
+    } catch (e) {
+      await openModal('安装失败', `<div style="font-size:12px;color:var(--crimson)">${escHtml(String(e))}</div>`, '关闭', false);
+    }
+  }
 }
 
-void boot();
+// ---------- Main Poll Loop ----------
+
+function renderAll(state: MonitorState): void {
+  currentState = state;
+  if (state.fingerprint) lastFingerprint = state.fingerprint;
+  const activeSess = getActiveSession(state);
+  if (!selectedSessionId && activeSess) {
+    selectedSessionId = activeSess.session_id;
+  }
+  renderQuota(state);
+  renderSidebar(state, activeSess);
+  renderHeader(activeSess, state);
+  renderChat(activeSess);
+  syncModelDockFromState(state);
+  updateStickyProgress();
+}
+
+async function pollNow(forceFull = false): Promise<void> {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  try {
+    const st = await fetchState(forceFull);
+    if (!st) return;
+    if (st.fingerprint) lastFingerprint = st.fingerprint;
+    if (st.changed === false && !forceFull) {
+      updateStickyProgress();
+      return;
+    }
+    renderAll(st);
+  } catch (err) {
+    console.warn('poll error:', err);
+  } finally {
+    pollInFlight = false;
+  }
+}
+
+// ---------- Event Listeners ----------
+
+followBtn?.addEventListener('click', () => {
+  autoFollow = !autoFollow;
+  followBtn.classList.toggle('is-on', autoFollow);
+  followBtn.setAttribute('aria-pressed', autoFollow ? 'true' : 'false');
+  if (autoFollow) pollNow(true);
+});
+
+themeBtn?.addEventListener('click', () => {
+  const cur = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  applyTheme(cur === 'dark' ? 'light' : 'dark');
+});
+
+updateBtn?.addEventListener('click', () => {
+  runUpdateCheck(false);
+});
+
+sideSearch?.addEventListener('input', () => {
+  searchQuery = sideSearch.value;
+  renderSidebar(currentState, getActiveSession(currentState));
+});
+
+sessSelect?.addEventListener('change', () => {
+  selectedSessionId = sessSelect.value;
+  autoFollow = false;
+  followBtn?.classList.remove('is-on');
+  pollNow(true);
+});
+
+// Sidebar click delegation
+sideList?.addEventListener(
+  'toggle',
+  (e) => {
+    const det = e.target as HTMLDetailsElement;
+    if (det?.matches('details.proj-group') && det.dataset.pkey) {
+      if (det.open) openProjects.add(det.dataset.pkey);
+      else openProjects.delete(det.dataset.pkey);
+    }
+  },
+  true,
+);
+
+sideList?.addEventListener('click', async (e) => {
+  const target = e.target as HTMLElement;
+  const actBtn = target.closest<HTMLElement>('[data-act]');
+  if (actBtn) {
+    e.stopPropagation();
+    e.preventDefault();
+    const act = actBtn.dataset.act;
+    if (act === 'rename-thread') {
+      const sid = actBtn.dataset.sid || '';
+      const cur = actBtn.dataset.title || '';
+      const res = await openModal('重命名对话', `<label class="modal-field">新名称<input name="title" value="${escHtml(cur)}"/></label>`);
+      if (res?.title) {
+        const st = await callPluginTool<MonitorState>('manage_codex_thread', { action: 'rename', session_id: sid, title: res.title });
+        if (st?.sessions) renderAll(st);
+        else await pollNow(true);
+      }
+    } else if (act === 'delete-thread') {
+      const sid = actBtn.dataset.sid || '';
+      const res = await openModal('删除对话', '<div style="font-size:12.5px;color:var(--ink-2)">确定从列表中隐藏/归档该对话？</div>', '删除');
+      if (res) {
+        const st = await callPluginTool<MonitorState>('manage_codex_thread', { action: 'delete', session_id: sid });
+        if (st?.sessions) renderAll(st);
+        else await pollNow(true);
+      }
+    } else if (act === 'rename-proj') {
+      const pid = actBtn.dataset.pid || '';
+      const cur = actBtn.dataset.name || '';
+      const res = await openModal('重命名项目', `<label class="modal-field">项目显示名称<input name="name" value="${escHtml(cur)}"/></label>`);
+      if (res?.name) {
+        const st = await callPluginTool<MonitorState>('manage_codex_project', { action: 'rename', project_id: pid, name: res.name });
+        if (st?.sessions) renderAll(st);
+        else await pollNow(true);
+      }
+    } else if (act === 'delete-proj') {
+      const pid = actBtn.dataset.pid || '';
+      const name = actBtn.dataset.name || pid;
+      const res = await openModal('移除项目', `<div style="font-size:12.5px;color:var(--ink-2)">确定移除项目分组 <strong>${escHtml(name)}</strong>？</div>`, '移除');
+      if (res) {
+        const st = await callPluginTool<MonitorState>('manage_codex_project', { action: 'delete', project_id: pid });
+        if (st?.sessions) renderAll(st);
+        else await pollNow(true);
+      }
+    }
+    return;
+  }
+
+  const item = target.closest<HTMLElement>('.side-item[data-sid]');
+  if (item?.dataset.sid) {
+    selectedSessionId = item.dataset.sid;
+    autoFollow = false;
+    followBtn?.classList.remove('is-on');
+    await pollNow(true);
+  }
+});
+
+// New project & new thread buttons
+newProjBtn?.addEventListener('click', async () => {
+  const res = await openModal(
+    '新建项目',
+    `<label class="modal-field">项目目录路径<input name="root_path" placeholder="例如 E:\\Star-CCM+automation"/></label>
+     <label class="modal-field">显示名称（可选）<input name="name" placeholder="项目别名"/></label>`,
+    '创建',
+  );
+  if (res?.root_path) {
+    const st = await callPluginTool<MonitorState>('manage_codex_project', {
+      action: 'create',
+      root_path: res.root_path,
+      name: res.name || '',
+    });
+    if (st?.sessions) renderAll(st);
+    else await pollNow(true);
+  }
+});
+
+newThreadBtn?.addEventListener('click', async () => {
+  const actSess = getActiveSession(currentState);
+  const defaultCwd = actSess?.cwd || currentState.active_thread?.cwd || '';
+  const res = await openModal(
+    '新建对话',
+    `<label class="modal-field">工作目录<input name="cwd" value="${escHtml(defaultCwd)}" placeholder="项目目录路径"/></label>
+     <label class="modal-field">对话标题（可选）<input name="title" placeholder="新任务对话"/></label>`,
+    '创建',
+  );
+  if (res?.cwd) {
+    const st = await callPluginTool<MonitorState>('manage_codex_thread', {
+      action: 'create',
+      cwd: res.cwd,
+      title: res.title || '',
+    });
+    if (st?.sessions) renderAll(st);
+    else await pollNow(true);
+  }
+});
+
+// Header bind / stop actions
+threadMeta?.addEventListener('click', async (e) => {
+  const target = e.target as HTMLElement;
+  const bindBtn = target.closest<HTMLElement>('#bind-pill');
+  if (bindBtn) {
+    const sid = bindBtn.dataset.sid || '';
+    const isBound = bindBtn.dataset.bound === '1';
+    const st = await callPluginTool<MonitorState>('select_codex_thread', {
+      session_id: isBound ? '' : sid,
+      cwd: isBound ? '' : bindBtn.dataset.cwd || '',
+      title: isBound ? '' : bindBtn.dataset.title || '',
+      project: isBound ? '' : bindBtn.dataset.proj || '',
+    });
+    if (st?.sessions) renderAll(st);
+    else await pollNow(true);
+    return;
+  }
+  const stopBtn = target.closest<HTMLElement>('#stop-task-btn');
+  if (stopBtn) {
+    const sid = stopBtn.dataset.sid || '';
+    const did = stopBtn.dataset.did || '';
+    const st = await callPluginTool<MonitorState>('stop_codex_task', {
+      session_id: sid,
+      dispatch_id: did,
+      reason: '用户点击中止任务',
+    });
+    if (st?.sessions) renderAll(st);
+    else await pollNow(true);
+  }
+});
+
+// Chat feed delegation: drawer open state, "查看完整", per-turn stop
+chatFeed?.addEventListener(
+  'toggle',
+  (e) => {
+    const det = e.target as HTMLDetailsElement;
+    if (det?.dataset.dkey) {
+      if (det.open) openDrawers.add(det.dataset.dkey);
+      else openDrawers.delete(det.dataset.dkey);
+    }
+  },
+  true,
+);
+
+chatFeed?.addEventListener('click', async (e) => {
+  const target = e.target as HTMLElement;
+  const expandBtn = target.closest<HTMLButtonElement>('.expand-full-btn');
+  if (expandBtn) {
+    const sid = expandBtn.dataset.sid || '';
+    const tid = expandBtn.dataset.tid || '';
+    expandBtn.disabled = true;
+    expandBtn.textContent = '加载完整内容…';
+    try {
+      const res = await callPluginTool<{ turn?: Turn }>('get_full_turn', { session_id: sid, turn_id: tid });
+      if (res?.turn) {
+        fullTurnsCache.set(`${sid}:${tid}`, res.turn);
+        renderChat(getActiveSession(currentState));
+      }
+    } catch (err) {
+      expandBtn.disabled = false;
+      expandBtn.textContent = '加载失败，重试';
+      console.error('get_full_turn failed:', err);
+    }
+    return;
+  }
+  const stopTurnBtn = target.closest<HTMLButtonElement>('.stop-turn-btn');
+  if (stopTurnBtn) {
+    const sid = stopTurnBtn.dataset.sid || '';
+    const did = stopTurnBtn.dataset.did || '';
+    stopTurnBtn.disabled = true;
+    stopTurnBtn.textContent = '中止中…';
+    const st = await callPluginTool<MonitorState>('stop_codex_task', {
+      session_id: sid,
+      dispatch_id: did,
+      reason: '中止本单',
+    });
+    if (st?.sessions) renderAll(st);
+    else await pollNow(true);
+  }
+});
+
+// ---------- Model Dock Interactions ----------
+
+modelDockPill?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (dockOpen && dockShowModels) {
+    dockShowModels = false;
+  } else {
+    dockOpen = !dockOpen;
+    dockShowModels = false;
+  }
+  renderModelDock();
+});
+
+modelSwitchBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  dockShowModels = true;
+  renderModelDock();
+});
+
+fastModeBtn?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  draftFast = !draftFast;
+  renderModelDock();
+  await commitModelConfig();
+});
+
+effortResetBtn?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  draftEffort = 'medium';
+  draftFast = false;
+  renderModelDock();
+  await commitModelConfig();
+});
+
+mpPolicyBtn?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  draftPolicy = draftPolicy === 'inherit_only' ? 'allow_override' : 'inherit_only';
+  renderModelDock();
+  await commitModelConfig();
+});
+
+modelPicker?.addEventListener('click', async (e) => {
+  const opt = (e.target as HTMLElement).closest<HTMLButtonElement>('.model-opt');
+  if (!opt) return;
+  e.stopPropagation();
+  draftModel = opt.dataset.model || '';
+  const allowed = getAllowedEffortsForModel(draftModel || currentState.available_models?.[0]?.slug || '', currentState);
+  if (!allowed.includes(draftEffort)) {
+    draftEffort = allowed.includes('medium') ? 'medium' : allowed[0] || 'medium';
+  }
+  dockShowModels = false;
+  renderModelDock();
+  await commitModelConfig();
+});
+
+function setEffortFromClientX(clientX: number): void {
+  if (!effortSlider) return;
+  const rect = effortSlider.getBoundingClientRect();
+  const efforts = getAllowedEffortsForModel(draftModel || currentState.available_models?.[0]?.slug || '', currentState);
+  if (!efforts.length) return;
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left - 15) / Math.max(1, rect.width - 30)));
+  const idx = Math.round(ratio * (efforts.length - 1));
+  const next = efforts[idx];
+  if (next && next !== draftEffort) {
+    draftEffort = next;
+    renderModelDock();
+  }
+}
+
+effortSlider?.addEventListener('pointerdown', (e) => {
+  isSliderDragging = true;
+  effortSlider.classList.add('is-dragging');
+  effortSlider.setPointerCapture(e.pointerId);
+  setEffortFromClientX(e.clientX);
+});
+
+effortSlider?.addEventListener('pointermove', (e) => {
+  if (!isSliderDragging) return;
+  setEffortFromClientX(e.clientX);
+});
+
+effortSlider?.addEventListener('pointerup', async (e) => {
+  if (!isSliderDragging) return;
+  isSliderDragging = false;
+  effortSlider.classList.remove('is-dragging');
+  try {
+    effortSlider.releasePointerCapture(e.pointerId);
+  } catch {
+    // ignore
+  }
+  await commitModelConfig();
+});
+
+effortSlider?.addEventListener('keydown', async (e) => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  e.preventDefault();
+  const efforts = getAllowedEffortsForModel(draftModel || currentState.available_models?.[0]?.slug || '', currentState);
+  const idx = Math.max(0, efforts.indexOf(draftEffort));
+  const nextIdx = e.key === 'ArrowRight' ? Math.min(efforts.length - 1, idx + 1) : Math.max(0, idx - 1);
+  if (efforts[nextIdx] && efforts[nextIdx] !== draftEffort) {
+    draftEffort = efforts[nextIdx];
+    renderModelDock();
+    await commitModelConfig();
+  }
+});
+
+document.addEventListener('click', (e) => {
+  if (!dockOpen) return;
+  if (modelDock && !modelDock.contains(e.target as Node)) {
+    dockOpen = false;
+    dockShowModels = false;
+    renderModelDock();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (actionModal?.classList.contains('open')) {
+      closeModal(null);
+    } else if (dockOpen) {
+      dockOpen = false;
+      dockShowModels = false;
+      renderModelDock();
+    }
+  }
+});
+
+// ---------- Boot ----------
+
+async function boot(): Promise<void> {
+  initTheme();
+  if (!isWebMode) {
+    try {
+      await app.connect();
+    } catch (err) {
+      console.warn('MCP App connect failed, continuing:', err);
+    }
+  }
+
+  const params = new URLSearchParams(location.search);
+  if (params.get('refresh_quota') === '1') {
+    callPluginTool('refresh_codex_quota', {}).catch(() => {});
+  }
+
+  await pollNow(true);
+  pollTimer = window.setInterval(() => {
+    if (!document.hidden) pollNow(false);
+  }, 1500);
+
+  progressTimer = window.setInterval(() => {
+    if (!document.hidden) updateStickyProgress();
+  }, 1000);
+
+  window.setTimeout(() => runUpdateCheck(true), 2500);
+}
+
+boot();
